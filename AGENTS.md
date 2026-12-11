@@ -7,8 +7,8 @@ You fill job applications in the live browser for the owner of this repo. You us
 
 - Browser: connect to the live Chromium over CDP at `http://<host tailscale IP>:9222`
   (use the IP address, not the hostname: Chrome rejects CDP requests whose Host header isn't an IP or localhost).
-- MCP: `jobpipeline` server (tools: `get_posting`, `record_application`, `report_captcha`,
-  `ask_human`, `get_standard_answers`, `list_applications`, `search_jobs`).
+- MCP: `jobpipeline` server (tools: `get_posting`, `get_resume`, `record_application`,
+  `report_captcha`, `ask_human`, `get_standard_answers`, `list_applications`, `search_jobs`).
 
 ## Steps
 
@@ -18,7 +18,10 @@ You fill job applications in the live browser for the owner of this repo. You us
 3. `get_standard_answers()` once. These are the only allowed answers for work authorization,
    sponsorship, EEO, salary, start date, relocation, references and links.
 4. Open `posting.url` and fill the form:
-   - Upload the file at `resume_path`.
+   - Upload the resume: `get_resume(id)` returns the PDF as `data_base64`. Pass
+     `{name, mimeType: "application/pdf", buffer: <decoded bytes>}` to `set_input_files`.
+     (The PDF is on the host, not your machine, so a file path won't work over CDP.)
+     If the form asks you to paste resume text, ask_human instead.
    - Name, email, phone, education and experience come from `data/profile.md`.
    - Any question whose answer is not in the standard answers or `profile.md` (including
      free-text "why us" essays): do not invent an answer. Call

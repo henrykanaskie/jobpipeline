@@ -4,6 +4,7 @@
 #   tailscale serve --bg --tcp 8765 tcp://localhost:8765     # MCP server
 #   tailscale serve --bg --https 6080 http://localhost:6080  # live browser (phone)
 #   tailscale serve --bg --tcp 9222 tcp://localhost:9222     # CDP for Codex
+# The resume service (8800) is only reached by screening, inside this network; don't share it.
 # Never bind these to 0.0.0.0 on a home network.
 x-app: &app
   build: .
@@ -43,10 +44,18 @@ services:
     # lets RESUME_SERVICE_URL=http://host.docker.internal:<port> reach a service running on the host
     extra_hosts: ["host.docker.internal:host-gateway"]
 
+  resume:
+    <<: *app
+    command: python -m jobpipeline.resume.service --host 0.0.0.0 --port 8800
+    volumes:
+      - ./data:/app/data:ro          # profile.md, base_resume.md
+      - ./resumes:/app/resumes       # tailored PDFs are written here
+    ports: ["127.0.0.1:8800:8800"]   # host-only, for curl localhost:8800/health
+
   mcp:
     <<: *app
     command: python -m jobpipeline.mcp_server --http --host 0.0.0.0 --port 8765
-    volumes: ["./data:/app/data:ro"]
+    volumes: ["./data:/app/data:ro", "./resumes:/app/resumes:ro"]
     ports: ["127.0.0.1:8765:8765"]
 
   browser:

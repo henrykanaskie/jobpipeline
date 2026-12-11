@@ -2,16 +2,19 @@
 
 Ordered roughly by when it blocks you. ⚠ marks things only you can decide or do.
 
-## 1. Resume service (yours)
+## 1. Resume service
 
-- [ ] Implement `POST /score`, `POST /tailor`, `GET /tailor/{job_id}` per `docs/resume-service.md`
-- [ ] Scoring prompt and model choice; give `/score` its own cheap model and queue, separate from tailoring
-- [ ] Spend cap inside the service (Screening also caps at `SCORE_DAILY_LIMIT` calls/day)
-- [ ] Return `429` while waiting out usage limits; make `/tailor` idempotent on `job_id`
-- [ ] "No invented claims" check: every resume claim traces to `profile.md` or the base resume
-- [ ] ⚠ Unattended use: check your Claude plan's terms; use an API key for the 24/7 parts
-- [ ] Where tailored resumes are written (`resume_path`) and how they reach the repo
-- [ ] Set `RESUME_SERVICE_URL` (and token) in `.env`
+- [x] `POST /score`, `POST /tailor`, `GET /tailor/{job_id}` (`jobpipeline/resume`, compose service `resume`)
+- [x] Cheap model for `/score` (Haiku); tailoring on its own worker thread and model (Opus)
+- [x] Spend cap inside the service (`RESUME_DAILY_BUDGET_USD`), every call logged in `llm_calls`
+- [x] `429` while rate-limited or over budget; `/tailor` idempotent on `job_id`
+- [x] "No invented claims" check in code (`verify.py`); one repair round, then `failed`
+- [x] Resumes written to `./resumes`; Codex gets them via the `get_resume` MCP tool
+- [ ] ⚠ `ANTHROPIC_API_KEY` in `.env` (an API key, not a subscription login: this runs unattended)
+- [ ] ⚠ Smoke-test the live API once `profile.md` is filled (the model calls were only tested against a fake):
+      `docker compose exec resume python -m jobpipeline.resume.dryrun score <id>` then `... tailor <id>`
+- [ ] Look at the first ~10 tailored `.md` files: the fact check can't catch a fact reworded into a stronger claim
+- [ ] Tune the scoring rubric in `jobpipeline/resume/tailor.py` after the 50-job hand check (section 6)
 
 ## 1b. carpet-crawler dependency
 
@@ -33,8 +36,8 @@ Ordered roughly by when it blocks you. ⚠ marks things only you can decide or d
 
 ## 3. Content only you can write
 
-- [ ] `data/profile.md`: education, experience, projects, skills, "never claim" list
-- [ ] Base resume
+- [ ] `data/profile.md`: contact, education, experience, projects, skills, "never claim" list. Until it has facts, `/score` answers 503 and nothing is scored
+- [ ] Base resume (optional): `data/base_resume.md`, same format; its lines become facts `B1…`
 - [ ] `data/standard_answers.yaml`: every `null` filled or deliberately left unknown
 - [ ] `config/preferences.yaml`: real title/location keywords. The example rejects ~96% of Simplify postings; look at 20–30 `filtered_out` rows before trusting it
 - [ ] `config/sources.yaml`: carpet-crawler is on by default; add direct boards only for companies it misses
@@ -62,6 +65,8 @@ Ordered roughly by when it blocks you. ⚠ marks things only you can decide or d
 
 ## Known limitations (acceptable for now)
 
+- The resume fact check is lexical: it catches invented numbers, tools and names, not a true fact inflated ("contributed" → "led"). A wrong citation that happens to contain the same words also passes
+- Tailoring runs one job at a time; a burst of matches queues up (fine at a few matches a day)
 - Cross-source dedupe matches on company + exact normalized title; a retitled duplicate gets through
 - Descriptions for JavaScript-only pages (e.g. Workable, Oracle, BambooHR links from Simplify) can't be fetched; those postings are scored on title and company only
 - Description fetch skips pages behind a login or a bot challenge and doesn't retry them. It waits 5 s between requests to the same host, so a batch of 20 postings on one host takes about 100 s

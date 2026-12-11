@@ -4,6 +4,7 @@
     python -m jobpipeline.mcp_server --http --port 8765   # streamable HTTP (reach it over Tailscale)
 """
 import argparse
+import base64
 import os
 from datetime import datetime
 from pathlib import Path
@@ -13,7 +14,9 @@ from mcp.server.mcpserver import MCPServer
 
 from . import db, notify
 
-STANDARD_ANSWERS = Path(__file__).resolve().parent.parent / "data" / "standard_answers.yaml"
+ROOT = Path(__file__).resolve().parent.parent
+STANDARD_ANSWERS = ROOT / "data" / "standard_answers.yaml"
+RESUMES_DIR = Path(os.environ.get("RESUMES_DIR") or ROOT / "resumes")
 
 APPLICATION_STATUSES = {"in_progress", "captcha_wait", "submitted", "needs_manual", "failed"}
 OUTCOMES = {"no_response", "rejected", "interview", "offer"}
@@ -148,6 +151,38 @@ def list_applications(status: str | None = None, limit: int = 50) -> list[dict]:
     params.append(max(1, min(limit, 200)))
     with db.connect() as conn:
         return [_jsonable(r) for r in conn.execute(sql, params).fetchall()]
+
+
+@server.tool()
+def get_resume(posting_id: str) -> dict:
+    """The tailored resume PDF for a posting, base64-encoded, for uploading from a machine that
+    doesn't share the host's disk. With Playwright: decode `data_base64` and pass
+    {name, mimeType, buffer} to set_input_files. Also returns `review_md`: the same resume as
+    Markdown with each bullet's source fact ids."""
+    with db.connect() as conn:
+        row = conn.execute("SELECT resume_path FROM postings WHERE id = %s", (posting_id,)).fetchone()
+    if row is None:
+        raise ValueError(f"no posting with id {posting_id}")
+    if not row["resume_path"]:
+        raise ValueError("this posting has no tailored resume yet")
+    path = resume_file(row["resume_path"])
+    md = path.with_suffix(".md")
+    return {"name": path.name, "mime_type": "application/pdf",
+            "data_base64": base64.b64encode(path.read_bytes()).decode(),
+            "review_md": md.read_text() if md.exists() else None}
+
+
+def resume_file(resume_path: str) -> Path:
+    """resumes/2026-12/x.pdf -> file under RESUMES_DIR; refuses anything that escapes it."""
+    rel = Path(resume_path)
+    if rel.parts and rel.parts[0] == "resumes":
+        rel = Path(*rel.parts[1:])
+    path = (RESUMES_DIR / rel).resolve()
+    if not path.is_relative_to(RESUMES_DIR.resolve()):
+        raise ValueError(f"resume_path {resume_path!r} is outside the resumes directory")
+    if not path.is_file():
+        raise ValueError(f"resume file {resume_path!r} not found")
+    return path
 
 
 @server.tool()

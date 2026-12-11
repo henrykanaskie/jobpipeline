@@ -7,13 +7,18 @@ dependencies = [
     "requests>=2.31",
     "PyYAML>=6.0",
     "mcp>=2.0",
+    # resume service
+    "anthropic>=2.20",
+    "reportlab>=4.0",
+    "starlette>=0.40",
+    "uvicorn>=0.30",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
 
 [tool.setuptools]
-packages = ["jobpipeline", "jobpipeline.sources"]
+packages = ["jobpipeline", "jobpipeline.sources", "jobpipeline.resume"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

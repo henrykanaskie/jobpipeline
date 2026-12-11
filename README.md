@@ -1,9 +1,8 @@
 # jobpipeline
 
-Job crawler → Postings DB → screening → your resume service → Codex in a live browser.
-This repo holds everything except the resume service (scoring + tailoring), which is yours;
-its contract is in [`docs/resume-service.md`](docs/resume-service.md). What's left to do is in
-[`docs/TODO.md`](docs/TODO.md).
+Job crawler → Postings DB → screening → resume service (score + tailor) → Codex in a live browser.
+The resume service's contract and the bundled implementation are in
+[`docs/resume-service.md`](docs/resume-service.md). What's left to do is in [`docs/TODO.md`](docs/TODO.md).
 
 ## Services (`docker compose up -d --build`)
 
@@ -12,6 +11,7 @@ its contract is in [`docs/resume-service.md`](docs/resume-service.md). What's le
 | `postgres` | Postings DB. Schema in `db/schema.sql`, applied/upgraded automatically on start |
 | `crawler` | Every 15 min: reads [carpet-crawler](https://crawler.carsonsecrest.me/)'s `data.json` (~4,300 ATS boards plus Simplify, newgrad-jobs.com and Hacker News) → `postings`. Optional direct crawls of Greenhouse, Lever, Ashby, Workday, Simplify and HN for companies it misses. URL dedupe + cross-source dedupe (same company + title from another source within 45 days). Alerts when a source breaks, recovers, or the feed goes stale |
 | `screening` | Every 60 s: CAPTCHA timeout → applied-company skip → keyword pre-filter → fetch missing descriptions (rate-limited; skips login walls and CAPTCHA pages) → `/score` → `/tailor` for matches → poll until tailored |
+| `resume` | Resume service: `/score` with a cheap model, `/tailor` queued to a background worker that writes a one-page PDF to `./resumes`. Every bullet must cite `data/profile.md` facts and passes a code-level fact check, or the job fails. Daily spend cap |
 | `mcp` | MCP server for Claude Code and Codex (tools below) |
 | `browser` | Chromium + noVNC. You watch/solve CAPTCHAs from your phone; Codex drives it over CDP |
 | `backup` | Nightly `pg_dump` to `./backups`, keeps 14 days |
@@ -26,8 +26,8 @@ new ─┬─> skipped_applied
                                        └─> tailor_failed
 ```
 
-MCP tools: `search_jobs`, `get_posting`, `record_application`, `report_captcha`, `ask_human`,
-`list_applications`, `get_standard_answers`.
+MCP tools: `search_jobs`, `get_posting`, `get_resume`, `record_application`, `report_captcha`,
+`ask_human`, `list_applications`, `get_standard_answers`.
 
 Notifications (Discord webhooks): new postings go to the feed channel; matches, CAPTCHAs, tailored resumes,
 source breakage and resume-service outages go to the alert channel.
@@ -53,6 +53,8 @@ tailscale serve --bg --tcp 9222 tcp://localhost:9222
 - Phone: open `LIVE_BROWSER_URL` and log in with `VNC_PASSWORD`
 - Web UI: `scripts/publish_web.sh` every 2 h from cron (see the script header)
 - Threshold review: `python -m jobpipeline.report` monthly
+- Resume service: `curl localhost:8800/health` (spend, queue); try it on a posting with
+  `docker compose exec resume python -m jobpipeline.resume.dryrun score <posting_id>`
 
 Config files are mounted read-only and re-read on every loop: `config/sources.yaml` (boards),
 `config/preferences.yaml` (pre-filter).

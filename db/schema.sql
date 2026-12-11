@@ -75,3 +75,33 @@ CREATE TABLE IF NOT EXISTS score_calls (
     id        bigserial PRIMARY KEY,
     called_at timestamptz NOT NULL DEFAULT now()
 );
+
+-- ---------------------------------------------------------------------------------------------
+-- Resume service (jobpipeline/resume). Its own tables; the pipeline only talks to it over HTTP.
+
+-- One row per /tailor request. job_id is Screening's posting id: the idempotency key.
+CREATE TABLE IF NOT EXISTS tailor_jobs (
+    job_id       text PRIMARY KEY,
+    job          jsonb NOT NULL,                  -- the Job object as received
+    status       text NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'running', 'done', 'failed')),
+    attempts     integer NOT NULL DEFAULT 0,      -- unexpected errors only; usage-limit waits don't count
+    not_before   timestamptz NOT NULL DEFAULT now(),
+    resume_path  text,
+    summary      text,
+    error        text,
+    created_at   timestamptz NOT NULL DEFAULT now(),
+    updated_at   timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS tailor_jobs_queue_idx ON tailor_jobs (status, not_before);
+
+-- Every model call, for the daily spend cap and for knowing what this costs.
+CREATE TABLE IF NOT EXISTS llm_calls (
+    id             bigserial PRIMARY KEY,
+    called_at      timestamptz NOT NULL DEFAULT now(),
+    purpose        text NOT NULL,                 -- score | tailor | repair
+    model          text NOT NULL,
+    input_tokens   integer NOT NULL,
+    output_tokens  integer NOT NULL,
+    usd            numeric NOT NULL
+);
+CREATE INDEX IF NOT EXISTS llm_calls_time_idx ON llm_calls (called_at DESC);
