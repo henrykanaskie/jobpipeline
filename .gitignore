@@ -7,3 +7,5 @@ web/data.json
 *.egg-info/
 backups/
 resumes/
+.codex-home/
+build/

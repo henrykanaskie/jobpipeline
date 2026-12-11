@@ -46,11 +46,28 @@ services:
 
   resume:
     <<: *app
+    build: {context: ., dockerfile: Dockerfile.resume}   # adds the claude and codex CLIs
     command: python -m jobpipeline.resume.service --host 0.0.0.0 --port 8800
     volumes:
       - ./data:/app/data:ro          # profile.md, base_resume.md
       - ./resumes:/app/resumes       # tailored PDFs are written here
+      # Codex sign-in (only if you use AI_CLI/SCORE_AI/TAILOR_AI=codex): set CODEX_HOME_DIR in .env
+      # to the absolute path of your ~/.codex. Read-write because Codex refreshes its token.
+      - ${CODEX_HOME_DIR:-./.codex-home}:/root/.codex
+    # LOCAL_AI_URL=http://host.docker.internal:11434/v1 reaches Ollama running on the host
+    extra_hosts: ["host.docker.internal:host-gateway"]
     ports: ["127.0.0.1:8800:8800"]   # host-only, for curl localhost:8800/health
+
+  # Optional local model for scoring: `docker compose --profile local-ai up -d`, then
+  # `docker compose exec ollama ollama pull <model>` and in .env LOCAL_AI_URL=http://ollama:11434/v1.
+  # No host port: only the resume service talks to it. On a Mac, Docker can't use the GPU, so run
+  # Ollama natively instead, started with OLLAMA_HOST=0.0.0.0 so containers can reach it (keep that
+  # host off untrusted networks: Ollama has no auth), and keep the default LOCAL_AI_URL.
+  ollama:
+    image: ollama/ollama
+    profiles: ["local-ai"]
+    restart: unless-stopped
+    volumes: ["ollama-models:/root/.ollama"]
 
   mcp:
     <<: *app
@@ -80,3 +97,4 @@ services:
 volumes:
   pgdata:
   browser-profile:
+  ollama-models:

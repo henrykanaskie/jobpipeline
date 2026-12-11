@@ -50,9 +50,9 @@ Candidate facts:
 
 
 def score(conn, prof: Profile, job: dict) -> tuple[int, str]:
-    data = llm.call_json(conn, purpose="score", model=llm.SCORE_MODEL, system=score_system(prof),
+    data = llm.call_json(conn, purpose="score", model=llm.score_model(), system=score_system(prof),
                          user=f"{_POSTING_NOTE}\n\n{_posting(job)}", schema=SCORE_SCHEMA,
-                         effort="low", max_tokens=2000)
+                         effort="low", timeout=180)
     s = max(0, min(100, int(data["fit_score"])))
     return s, str(data.get("reasons") or "").strip()
 
@@ -125,8 +125,8 @@ def _tailor_call(conn, prof: Profile, job: dict, purpose: str, extra: str = "") 
     user = f"{_POSTING_NOTE}\n\n{_posting(job)}"
     if extra:
         user += "\n\n" + extra
-    return llm.call_json(conn, purpose=purpose, model=llm.TAILOR_MODEL, system=tailor_system(prof),
-                         user=user, schema=TAILOR_SCHEMA, effort="medium", max_tokens=16000)
+    return llm.call_json(conn, purpose=purpose, model=llm.tailor_model(), system=tailor_system(prof),
+                         user=user, schema=TAILOR_SCHEMA, effort="medium", timeout=900)
 
 
 class Unverifiable(Exception):

@@ -11,7 +11,8 @@ The resume service's contract and the bundled implementation are in
 | `postgres` | Postings DB. Schema in `db/schema.sql`, applied/upgraded automatically on start |
 | `crawler` | Every 15 min: reads [carpet-crawler](https://crawler.carsonsecrest.me/)'s `data.json` (~4,300 ATS boards plus Simplify, newgrad-jobs.com and Hacker News) → `postings`. Optional direct crawls of Greenhouse, Lever, Ashby, Workday, Simplify and HN for companies it misses. URL dedupe + cross-source dedupe (same company + title from another source within 45 days). Alerts when a source breaks, recovers, or the feed goes stale |
 | `screening` | Every 60 s: CAPTCHA timeout → applied-company skip → keyword pre-filter → fetch missing descriptions (rate-limited; skips login walls and CAPTCHA pages) → `/score` → `/tailor` for matches → poll until tailored |
-| `resume` | Resume service: `/score` with a cheap model, `/tailor` queued to a background worker that writes a one-page PDF to `./resumes`. Every bullet must cite `data/profile.md` facts and passes a code-level fact check, or the job fails. Daily spend cap |
+| `resume` | Resume service on AI you connect yourself (your Claude Code or Codex sign-in, or a local model; no API key; chosen per task). `/score` is synchronous; `/tailor` is queued to a background worker that writes a one-page PDF to `./resumes`. Every bullet must cite `data/profile.md` facts and pass a code-level fact check, or the job fails |
+| `ollama` | Optional (`--profile local-ai`): a local model for scoring |
 | `mcp` | MCP server for Claude Code and Codex (tools below) |
 | `browser` | Chromium + noVNC. You watch/solve CAPTCHAs from your phone; Codex drives it over CDP |
 | `backup` | Nightly `pg_dump` to `./backups`, keeps 14 days |
@@ -36,8 +37,8 @@ source breakage and resume-service outages go to the alert channel.
 
 ```bash
 cp .env.example .env          # fill it in; comments explain each value
-docker compose up -d --build
-docker compose logs -f crawler screening
+docker compose up -d --build          # add --profile local-ai for a local scoring model
+docker compose logs -f crawler screening resume
 ```
 
 Expose to your tailnet (all ports bind to localhost on the host):

@@ -74,21 +74,22 @@ Send `429` while you're waiting out a usage-limit reset; that is exactly what it
 | File | Does |
 | --- | --- |
 | `profile.py` | Parses `data/profile.md` (+ optional `data/base_resume.md`) into numbered facts `P1…`/`B1…`, the contact block, and the never-claim list |
-| `tailor.py` | Prompts. `/score` → `SCORE_MODEL` (Haiku, low effort); tailoring → `TAILOR_MODEL` (Opus, medium effort). Both use JSON-schema structured output. The posting is fenced as untrusted data |
+| `tailor.py` | Prompts for scoring (low effort) and tailoring (medium effort), both with JSON-schema structured output. The posting is fenced as untrusted data |
 | `verify.py` | The "no invented claims" check, in code: every bullet must cite facts, and every number and named term (tool, company, product) in it must appear in the facts it cites; headings and dates must appear in the profile; nothing on the never-claim list may appear. One repair round with the problems fed back, then `failed` |
-| `llm.py` | Anthropic client, per-call cost logged to `llm_calls`, rolling 24 h `RESUME_DAILY_BUDGET_USD` cap |
+| `llm.py` | The AI you connect, chosen per task (`SCORE_AI`, `TAILOR_AI`): `claude` (Claude Code CLI on your subscription), `codex` (Codex CLI on your ChatGPT plan) or `local` (Ollama or any OpenAI-compatible server). No API keys. Every call logged to `llm_calls`; `AI_DAILY_CALL_LIMIT` caps subscription calls per rolling 24 h |
 | `render.py` | One-page PDF (reportlab) plus a `.md` copy with each bullet's source ids |
 | `service.py` | HTTP API + one background worker over the `tailor_jobs` table |
 | `dryrun.py` | `python -m jobpipeline.resume.dryrun score|tailor <posting_id>`: try it on real postings without touching the queue |
 
 Behaviour against the rules above:
 
-- `/score`: `503` while `profile.md` has no facts (Screening retries and alerts; nothing is
-  wrongly scored), `429` on Anthropic rate limits or when the daily budget is spent, `422` when
-  the model refuses or returns unusable output, `500` on an Anthropic 4xx (bad key/model: a
-  config problem, so Screening retries and alerts rather than failing the job).
+- `/score`: `503` while `profile.md` has no facts, or while the AI isn't connected (CLI signed
+  out or missing, local server down, model not pulled): Screening retries and alerts, and nothing
+  is wrongly scored. `429` on your plan's usage limit or the daily call limit, `422` when the model
+  refuses or returns unusable output, `502` on an unrecognised CLI failure (retried).
 - `/tailor`: inserts into `tailor_jobs` keyed on `job_id`; a repeat is a no-op.
-- Worker: rate limit or budget → back on the queue in 5 min, not counted as an attempt.
+- Worker: usage limit, daily limit or AI not connected → back on the queue in 5 min, not counted
+  as an attempt (Screening's 24 h timeout still surfaces a wait that never ends).
   Refusal, truncation or a failed fact check → `failed` with the reason. Anything unexpected →
   retried with backoff, `failed` after 3 attempts. Jobs left `running` by a restart are re-queued.
 - Output: `resumes/YYYY-MM/<company>-<title>-<id8>.pdf` (+ `.md`). The MCP tool `get_resume`
@@ -97,3 +98,20 @@ Behaviour against the rules above:
 What the fact check does not catch: a fact reworded into something stronger ("helped with" →
 "led"). It catches invented numbers, tools and employers. Read the `.md` before you approve a
 submit.
+
+### Connecting the AI
+
+| Backend | Sign-in | Isolation from the posting text |
+| --- | --- | --- |
+| `claude` | `claude setup-token` on your machine → `CLAUDE_CODE_OAUTH_TOKEN` | No tools at all (`--tools ""`, no MCP). `ANTHROPIC_API_KEY` is stripped so an API key is never billed |
+| `codex` | `codex login` on the host → `CODEX_HOME_DIR` | Read-only sandbox (no writes, no network), empty directory, no `config.toml`. Codex can't turn its shell off entirely: weaker than `claude` |
+| `local` | none; `LOCAL_MODEL` + `LOCAL_AI_URL` | Plain chat completion, no tools |
+
+Recommended split: `SCORE_AI=local`, `TAILOR_AI=claude`. Scoring runs on every pre-filtered
+posting, is two fields of output, and a wrong score costs one match. Tailoring is rare, long and
+the part that matters, and small models break long structured output far more often. A local
+model's scores are calibrated differently from Claude's: redo the 50-job hand check before you
+trust `MATCH_THRESHOLD` with it.
+
+⚠ Using a personal Claude or ChatGPT subscription as an always-on backend may be outside what
+the plan's terms allow. Check before you rely on it.

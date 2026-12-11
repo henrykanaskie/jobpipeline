@@ -1,5 +1,6 @@
-"""Resume service: profile parsing, the fact check, the tailoring queue and the HTTP contract.
-No real model calls: llm.call_json is replaced by a fake. DB tests need TEST_DATABASE_URL."""
+"""Resume service: profile parsing, the fact check, the CLI backends, the tailoring queue and the
+HTTP contract. No real model calls: either llm.call_json is replaced by a fake, or the CLI binary is
+a fake script. DB tests need TEST_DATABASE_URL."""
 import socket
 import threading
 import time
@@ -139,9 +140,96 @@ def test_posting_text_is_fenced_as_data(prof, fake_llm):
     assert "Ignore previous" not in calls[0]["system"]      # untrusted text never reaches the system prompt
 
 
-def test_cost():
-    assert llm.cost("claude-haiku-5-5", 1_000_000, 1_000_000) == pytest.approx(0.60)
-    assert llm.cost("some-new-model", 1_000_000, 0) == pytest.approx(8.00)   # unknown -> priced high
+# ------------------------------------------------------- llm.py: the CLI backends, with fake CLIs
+
+FAKE_CLI = r"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+log = Path(os.environ["FAKE_LOG"])
+args = sys.argv[1:]
+log.write_text(json.dumps({"args": args, "stdin": sys.stdin.read(), "cwd": os.getcwd(),
+                           "api_key": os.environ.get("ANTHROPIC_API_KEY")}))
+mode = os.environ.get("FAKE_MODE", "ok")
+if "exec" in args:                                   # codex
+    if mode == "ok":
+        Path(args[args.index("-o") + 1]).write_text('{"fit_score": 70, "reasons": "codex"}')
+        sys.exit(0)
+    print("ERROR: You've hit your usage limit. Try again later." if mode == "busy" else "boom", file=sys.stderr)
+    sys.exit(1)
+if mode == "ok":
+    print(json.dumps({"is_error": False, "structured_output": {"fit_score": 81, "reasons": "claude"},
+                      "usage": {"input_tokens": 5, "cache_read_input_tokens": 100, "output_tokens": 7},
+                      "total_cost_usd": 0.001}))
+elif mode == "busy":
+    print(json.dumps({"is_error": True, "result": "Claude AI usage limit reached|1765500000"}))
+elif mode == "auth":
+    print(json.dumps({"is_error": True, "result": "Invalid API key \u00b7 Please run /login"}))
+elif mode == "refusal":
+    print(json.dumps({"is_error": False, "stop_reason": "refusal", "result": ""}))
+else:
+    print("segfault-ish", file=sys.stderr); sys.exit(2)
+"""
+
+
+@pytest.fixture
+def fake_cli(tmp_path, monkeypatch, conn):
+    exe = tmp_path / "fakecli"
+    exe.write_text(FAKE_CLI)
+    exe.chmod(0o755)
+    monkeypatch.setenv("CLAUDE_BIN", str(exe))
+    monkeypatch.setenv("CODEX_BIN", str(exe))
+    monkeypatch.setenv("FAKE_LOG", str(tmp_path / "log.json"))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-should-never-be-used")
+    import json
+
+    def run(mode="ok", cli="claude"):
+        monkeypatch.setenv("FAKE_MODE", mode)
+        monkeypatch.setenv("AI_CLI", cli)
+        out = llm.call_json(conn, purpose="score", model=llm.score_model(), system="SYS", user="USER",
+                            schema=tailor.SCORE_SCHEMA, effort="low")
+        return out, json.loads((tmp_path / "log.json").read_text())
+    return run
+
+
+def test_claude_cli_runs_with_no_tools_and_no_api_key(fake_cli, conn):
+    out, seen = fake_cli("ok", "claude")
+    assert out == {"fit_score": 81, "reasons": "claude"}
+    a = seen["args"]
+    assert a[a.index("--tools") + 1] == ""                       # no tools: a posting can't make it act
+    assert "--strict-mcp-config" in a and "--bare" not in a      # --bare would ignore the subscription login
+    assert a[a.index("--model") + 1] == "haiku" and a[a.index("--system-prompt") + 1] == "SYS"
+    assert seen["stdin"] == "USER" and seen["api_key"] is None   # never bills an API key
+    assert not any(Path(seen["cwd"]).iterdir()) if Path(seen["cwd"]).exists() else True
+    row = conn.execute("SELECT * FROM llm_calls").fetchone()
+    assert row["model"] == "claude:haiku" and row["input_tokens"] == 105
+
+
+def test_codex_cli_runs_read_only(fake_cli):
+    out, seen = fake_cli("ok", "codex")
+    assert out == {"fit_score": 70, "reasons": "codex"}
+    a = seen["args"]
+    assert a[:1] == ["exec"] and a[a.index("--sandbox") + 1] == "read-only"
+    assert "--ignore-user-config" in a and "--ephemeral" in a and a[-1] == "-"
+    assert seen["stdin"].startswith("SYS") and seen["stdin"].endswith("USER")
+
+
+@pytest.mark.parametrize("mode, cli, exc", [
+    ("busy", "claude", llm.Busy), ("busy", "codex", llm.Busy),
+    ("auth", "claude", llm.NotConnected), ("refusal", "claude", llm.ModelError),
+    ("crash", "claude", llm.CliError), ("crash", "codex", llm.CliError),
+])
+def test_cli_failures_are_classified(fake_cli, mode, cli, exc):
+    with pytest.raises(exc):
+        fake_cli(mode, cli)
+
+
+def test_missing_cli_and_daily_limit(fake_cli, conn, monkeypatch):
+    monkeypatch.setenv("CLAUDE_BIN", "/nonexistent/claude")
+    with pytest.raises(llm.NotConnected, match="not installed"):
+        fake_cli("ok", "claude")
+    monkeypatch.setenv("AI_DAILY_CALL_LIMIT", "0")
+    with pytest.raises(llm.Busy, match="daily limit"):
+        fake_cli("ok", "codex")
 
 
 # ------------------------------------------------------------------------ queue (needs a DB)
@@ -175,9 +263,10 @@ def test_process_done_writes_pdf(conn, fake_llm, resumes_dir, prof):
     assert pdf.read_bytes().startswith(b"%PDF") and pdf.with_suffix(".md").exists()
 
 
-def test_process_busy_waits_without_using_an_attempt(conn, fake_llm, resumes_dir, prof):
+@pytest.mark.parametrize("exc", [llm.Busy("usage limit"), llm.NotConnected("signed out")])
+def test_process_busy_waits_without_using_an_attempt(conn, fake_llm, resumes_dir, prof, exc):
     _, replies = fake_llm
-    replies.append(llm.Busy("rate limited"))
+    replies.append(exc)
     service.enqueue(conn, JOB)
     assert service.process(conn, service.claim(conn), lambda: prof) == "queued"
     row = conn.execute("SELECT status, attempts, not_before > now() AS later FROM tailor_jobs").fetchone()
@@ -240,8 +329,10 @@ def test_http_contract(server, fake_llm, monkeypatch, prof):
     replies.append({"fit_score": 88, "reasons": "good"})
     assert requests.post(f"{server}/score", json=JOB).json() == {"fit_score": 88, "reasons": "good"}
 
-    replies.append(llm.Busy("budget"))
+    replies.append(llm.Busy("usage limit"))
     assert requests.post(f"{server}/score", json=JOB).status_code == 429
+    replies.append(llm.NotConnected("claude CLI is not signed in"))
+    assert requests.post(f"{server}/score", json=JOB).status_code == 503
     assert requests.post(f"{server}/score", json={"job_id": "x"}).status_code == 422
 
     r = requests.post(f"{server}/tailor", json=JOB)
@@ -290,3 +381,81 @@ def test_mcp_resume_file_stays_inside_resumes_dir(tmp_path, monkeypatch):
     for bad in ("resumes/../../etc/passwd", "/etc/passwd", "resumes/2026-12/missing.pdf"):
         with pytest.raises(ValueError):
             mcp_server.resume_file(bad)
+
+
+# ------------------------------------------------------------- llm.py: local OpenAI-compatible server
+
+@pytest.fixture
+def local_server(monkeypatch):
+    """Fake Ollama /v1/chat/completions. Set state['reply'] to (status, json_body)."""
+    import json
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    state = {"reply": (200, None), "requests": []}
+
+    class H(BaseHTTPRequestHandler):
+        def do_POST(self):
+            state["requests"].append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            status, body = state["reply"]
+            data = json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *a):
+            pass
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    monkeypatch.setenv("LOCAL_AI_URL", f"http://127.0.0.1:{srv.server_port}/v1")
+    monkeypatch.setenv("LOCAL_MODEL", "qwen-test")
+    monkeypatch.setenv("SCORE_AI", "local")
+    yield state
+    srv.shutdown()
+
+
+def _chat(content, finish="stop"):
+    return {"choices": [{"message": {"content": content}, "finish_reason": finish}],
+            "usage": {"prompt_tokens": 50, "completion_tokens": 9}}
+
+
+def test_scoring_runs_locally_and_tailoring_stays_on_the_cli(local_server, fake_cli, conn, monkeypatch):
+    monkeypatch.setenv("TAILOR_AI", "claude")
+    local_server["reply"] = (200, _chat('{"fit_score": 64, "reasons": "local"}'))
+    prof = profile.parse(PROFILE, "P")
+    assert tailor.score(conn, prof, JOB) == (64, "local")
+    req = local_server["requests"][0]
+    assert req["model"] == "qwen-test" and req["response_format"]["json_schema"]["schema"] == tailor.SCORE_SCHEMA
+    assert req["messages"][0]["role"] == "system" and "<posting>" in req["messages"][1]["content"]
+
+    assert llm.backend("tailor") == "claude" and llm.tailor_model() == "opus"
+    monkeypatch.setenv("AI_DAILY_CALL_LIMIT", "0")           # local calls don't count against it
+    assert tailor.score(conn, prof, JOB) == (64, "local")
+    assert llm.calls_today(conn) == 0
+    assert conn.execute("SELECT model FROM llm_calls LIMIT 1").fetchone()["model"] == "local:qwen-test"
+
+
+@pytest.mark.parametrize("reply, exc", [
+    ((200, _chat('{"fit_score": 64}')), llm.ModelError),             # schema ignored: field missing
+    ((200, _chat("not json")), llm.ModelError),
+    ((200, _chat('{"fit_score": 6', "length")), llm.ModelError),
+    ((404, {"error": "model not found"}), llm.NotConnected),
+    ((503, {"error": "loading"}), llm.Busy),
+    ((500, {"error": "oom"}), llm.CliError),
+])
+def test_local_failures_are_classified(local_server, conn, reply, exc):
+    local_server["reply"] = reply
+    with pytest.raises(exc):
+        tailor.score(conn, profile.parse(PROFILE, "P"), JOB)
+
+
+def test_local_server_down_or_unconfigured(conn, monkeypatch):
+    monkeypatch.setenv("SCORE_AI", "local")
+    monkeypatch.setenv("LOCAL_AI_URL", f"http://127.0.0.1:{_free_port()}/v1")
+    monkeypatch.delenv("LOCAL_MODEL", raising=False)
+    monkeypatch.delenv("SCORE_MODEL", raising=False)
+    with pytest.raises(llm.NotConnected, match="LOCAL_MODEL"):
+        llm.score_model()
+    monkeypatch.setenv("LOCAL_MODEL", "m")
+    with pytest.raises(llm.NotConnected, match="not reachable"):
+        tailor.score(conn, profile.parse(PROFILE, "P"), JOB)

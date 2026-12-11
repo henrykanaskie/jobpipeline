@@ -1,4 +1,4 @@
-"""Try the resume service's model calls on real postings, outside the queue. Costs real money.
+"""Try the resume service's model calls on real postings, outside the queue. Uses your AI CLI's quota.
 
     python -m jobpipeline.resume.dryrun score  <posting_id> [<posting_id> ...]
     python -m jobpipeline.resume.dryrun tailor <posting_id>
@@ -28,7 +28,7 @@ def main(argv: list[str]) -> None:
     if prof.empty:
         sys.exit("data/profile.md has no facts yet")
     with db.connect() as conn:
-        before = llm.spent_today(conn)
+        before = llm.calls_today(conn)
         for pid in argv[1:]:
             job = _job(conn, pid)
             if argv[0] == "score":
@@ -45,7 +45,7 @@ def main(argv: list[str]) -> None:
             render.pdf(resume, prof.contact, path)
             path.with_suffix(".md").write_text(render.markdown(resume, prof.contact))
             print(f"wrote {path}\n\n{resume['summary']}")
-        print(f"cost: ${llm.spent_today(conn) - before:.4f}")
+        print(f"AI calls used: {llm.calls_today(conn) - before}")
 
 
 if __name__ == "__main__":

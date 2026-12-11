@@ -7,9 +7,11 @@ POST /tailor           queue a tailored resume; idempotent on job_id
 GET  /tailor/{job_id}  queued | running | done | failed
 GET  /health           spend today, budget, queue depth
 
+The AI is whatever the user connects (see llm.py): their logged-in Claude Code or Codex CLI,
+or a model on their own machine. Scoring and tailoring can use different ones. No API key.
 A background thread works the tailoring queue one job at a time, so tailoring never blocks
-scoring. Usage-limit and budget waits push the job back onto the queue with a delay; they never
-turn into failures. Anything that can't be finished ends as `failed` with an `error`.
+scoring. Usage-limit waits and a signed-out CLI push the job back onto the queue with a delay;
+they never turn into failures. Anything that can't be finished ends as `failed` with an `error`.
 
 RESUMES_DIR   where PDFs are written (default ./resumes); resume_path is reported as resumes/YYYY-MM/...
 RESUME_SERVICE_TOKEN  if set, every request must send `Authorization: Bearer <token>`
@@ -23,7 +25,6 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-import anthropic
 import psycopg
 from psycopg.types.json import Jsonb
 from starlette.applications import Starlette
@@ -123,9 +124,12 @@ def process(conn, row: dict, load_profile=profile.load) -> str:
         _set(conn, job_id, status="done", resume_path=rel, summary=resume.get("summary") or "", error=None)
         log.info("tailored %s -> %s", job_id, rel)
         return "done"
-    except llm.Busy as e:
-        log.info("tailoring %s waits %d min: %s", job_id, BUSY_RETRY_MINUTES, e)
-        _requeue_later(conn, job_id, BUSY_RETRY_MINUTES)
+    except (llm.Busy, llm.NotConnected) as e:
+        # Waiting out a usage limit, or for you to sign the CLI back in. Not the job's fault, so
+        # it doesn't use an attempt; Screening's 24 h timeout still surfaces a wait that never ends.
+        (log.info if isinstance(e, llm.Busy) else log.error)(
+            "tailoring %s waits %d min: %s", job_id, BUSY_RETRY_MINUTES, e)
+        _requeue_later(conn, job_id, BUSY_RETRY_MINUTES, error=str(e))
         return "queued"
     except (llm.ModelError, tailor.Unverifiable) as e:
         _set(conn, job_id, status="failed", error=str(e))
@@ -183,11 +187,15 @@ def _score_sync(job: dict) -> JSONResponse:
             s, reasons = tailor.score(conn, prof, job)
         except llm.Busy as e:
             return _err(429, str(e))
+        except llm.NotConnected as e:
+            # 503, not 4xx: the posting is fine; the AI CLI needs signing in. Screening retries and alerts.
+            log.error("/score: %s", e)
+            return _err(503, str(e))
         except llm.ModelError as e:
             return _err(422, str(e))
-        except anthropic.APIStatusError as e:   # 400/401/403/404: our config, not this job
-            log.error("Anthropic API rejected /score request: %s", e)
-            return _err(500, f"model API error {e.status_code}")
+        except llm.CliError as e:
+            log.warning("/score: CLI failed: %s", e)
+            return _err(502, str(e))
     return JSONResponse({"fit_score": s, "reasons": reasons})
 
 
@@ -222,14 +230,23 @@ async def status_route(request: Request) -> JSONResponse:
     return await run_in_threadpool(go)
 
 
+def _safe(f):
+    try:
+        return f()
+    except llm.NotConnected as e:
+        return f"not configured: {e}"
+
+
 async def health_route(request: Request) -> JSONResponse:
 
     def go():
         with db.connect() as conn:
             q = conn.execute("SELECT status, count(*) AS n FROM tailor_jobs GROUP BY status").fetchall()
             return JSONResponse({"ok": True, "profile_facts": len(profile.load().facts),
-                                 "spent_24h_usd": round(llm.spent_today(conn), 4),
-                                 "budget_24h_usd": llm.daily_budget(),
+                                 "score_ai": _safe(lambda: f"{llm.backend('score')}:{llm.score_model()}"),
+                                 "tailor_ai": _safe(lambda: f"{llm.backend('tailor')}:{llm.tailor_model()}"),
+                                 "ai_calls_24h": llm.calls_today(conn),
+                                 "ai_call_limit_24h": llm.daily_limit(),
                                  "tailor_jobs": {r["status"]: r["n"] for r in q}})
     return await run_in_threadpool(go)
 

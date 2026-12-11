@@ -5,13 +5,17 @@ Ordered roughly by when it blocks you. ⚠ marks things only you can decide or d
 ## 1. Resume service
 
 - [x] `POST /score`, `POST /tailor`, `GET /tailor/{job_id}` (`jobpipeline/resume`, compose service `resume`)
-- [x] Cheap model for `/score` (Haiku); tailoring on its own worker thread and model (Opus)
-- [x] Spend cap inside the service (`RESUME_DAILY_BUDGET_USD`), every call logged in `llm_calls`
+- [x] AI is connected by the user, chosen per task: their Claude Code / Codex sign-in or a local model; no API key
+- [x] Scoring can run on a local model; tailoring on its own worker thread and model
+- [x] Daily cap on subscription calls (`AI_DAILY_CALL_LIMIT`), every call logged in `llm_calls`
 - [x] `429` while rate-limited or over budget; `/tailor` idempotent on `job_id`
 - [x] "No invented claims" check in code (`verify.py`); one repair round, then `failed`
 - [x] Resumes written to `./resumes`; Codex gets them via the `get_resume` MCP tool
-- [ ] ⚠ `ANTHROPIC_API_KEY` in `.env` (an API key, not a subscription login: this runs unattended)
-- [ ] ⚠ Smoke-test the live API once `profile.md` is filled (the model calls were only tested against a fake):
+- [ ] ⚠ Connect the AI in `.env`: `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) for tailoring; a local model for scoring (`--profile local-ai`, `ollama pull`, `LOCAL_MODEL`)
+- [ ] ⚠ Check your Claude/ChatGPT plan's terms on using it as an always-on backend
+- [ ] ⚠ Pick the local model by testing it: run `dryrun score` on ~30 postings with local and with claude, and compare
+- [ ] `docker compose build resume` once: the image with Node and the CLIs was never built in the sandbox
+- [ ] ⚠ Smoke-test for real once `profile.md` is filled (the AI calls were only tested against fake CLIs and a fake server):
       `docker compose exec resume python -m jobpipeline.resume.dryrun score <id>` then `... tailor <id>`
 - [ ] Look at the first ~10 tailored `.md` files: the fact check can't catch a fact reworded into a stronger claim
 - [ ] Tune the scoring rubric in `jobpipeline/resume/tailor.py` after the 50-job hand check (section 6)
