@@ -1,4 +1,5 @@
 """Integration tests; need TEST_DATABASE_URL pointing at a throwaway Postgres database."""
+import os
 from unittest import mock
 
 from jobpipeline import crawler, db, mcp_server, screening
@@ -55,7 +56,7 @@ def test_zero_result_alert_fires_once_then_recovery(conn):
 
 
 def test_mcp_tools_roundtrip(conn, monkeypatch):
-    monkeypatch.setenv("DATABASE_URL", conn.info.dsn)
+    monkeypatch.setenv("DATABASE_URL", os.environ["TEST_DATABASE_URL"])   # conn.info.dsn leaves out the password
     db.insert_postings(conn, [_p("https://a/1", title="Backend Engineer"), _p("https://b/1", company="ramp")])
     [hit] = mcp_server.search_jobs("backend")
     assert hit["url"] == "https://a/1"

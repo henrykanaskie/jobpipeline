@@ -18,7 +18,7 @@ import time
 from urllib.parse import urlsplit
 
 from .. import http
-from ._common import posting
+from ._common import each, posting
 
 NAME = "workday"
 PAGE_SIZE = 20
@@ -120,12 +120,10 @@ def parse(payload: dict, board: dict) -> list[dict]:
     host, tenant, site = board_parts(board)
     base = _public_base(host, tenant, site)
     raw = payload.get("jobPostings", [])
-    out = [
-        posting(NAME, board["company"], j["title"], _location(j),
-                f"{base}{j['externalPath']}", None)   # description fetched later
-        for j in raw
-        if j.get("externalPath") and j.get("title")
-    ]
+    out = each(NAME, raw, lambda j: posting(
+        NAME, board["company"], j["title"], _location(j),
+        f"{base}{j['externalPath']}", None,   # description fetched later
+    ) if j.get("externalPath") and j.get("title") else None)
     if raw and not out:
         raise WorkdayError(f"{len(raw)} postings but none had a title and externalPath; format changed?")
     return out
