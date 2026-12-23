@@ -4,15 +4,17 @@ import pytest
 from jobpipeline import db, report, resume_client, screening
 
 
-def _p(url, company="stripe", title="Software Engineer", source="greenhouse"):
+def _p(url, company="stripe", title="Software Engineer", source="greenhouse", location="Remote"):
     return {"source": source, "company": company, "company_display": company.title(), "title": title,
-            "location": "Remote", "url": url, "full_text": "x" * 300}
+            "location": location, "url": url, "full_text": "x" * 300}
 
 
 @pytest.fixture
 def fake_service(monkeypatch):
     state = {"scores": {}, "tailor": {}, "requested": [], "down": False}
     monkeypatch.setenv("RESUME_SERVICE_URL", "http://fake")
+    monkeypatch.setattr(screening, "_score_failures", 0)
+    monkeypatch.setattr(screening, "_score_resume_at", 0.0)
     monkeypatch.setattr(screening.notify, "alert", lambda m: state.setdefault("alerts", []).append(m))
     monkeypatch.setattr(screening.notify, "match", lambda p: state.setdefault("matches", []).append(p["url"]))
 
@@ -39,6 +41,21 @@ def test_cross_source_dedupe(conn):
                                         source="simplify")]) == []
     # same source, different URL: kept (could be a separate req)
     assert len(db.insert_postings(conn, [_p("https://gh/2", title="Software Engineer, New Grad")])) == 1
+
+
+def test_cross_source_dedupe_keeps_other_locations(conn):
+    db.insert_postings(conn, [_p("https://s/1", source="simplify", location="London, UK")])
+    # different place: a different job
+    assert len(db.insert_postings(conn, [_p("https://gh/1", location="New York, NY")])) == 1
+    # a place already listed, written less precisely: the same job
+    assert db.insert_postings(conn, [_p("https://hn/1", source="hackernews", location="New York")]) == []
+
+
+def test_cross_source_dedupe_ignores_filtered_out_rows(conn):
+    db.insert_postings(conn, [_p("https://s/1", source="simplify")])
+    conn.execute("UPDATE postings SET status = 'filtered_out'")
+    conn.commit()
+    assert len(db.insert_postings(conn, [_p("https://gh/1")])) == 1
 
 
 def test_score_match_tailor_done(conn, fake_service):
@@ -92,8 +109,11 @@ def test_service_down_leaves_posting_and_daily_cap(conn, fake_service, monkeypat
     assert conn.execute("SELECT count(*) AS n FROM postings WHERE status='pending_score'").fetchone()["n"] == 5
     fake_service["down"] = False
     fake_service["scores"] = {f"https://a/{i}": 10 for i in range(5)}
-    monkeypatch.setattr(screening, "SCORE_DAILY_LIMIT", 3)    # 1 call already spent while down
-    assert screening.score_pending(conn) == 2
+    monkeypatch.setattr(screening, "SCORE_DAILY_LIMIT", 3)
+    assert screening.score_pending(conn) == 0                  # still backing off
+    monkeypatch.setattr(screening, "_score_resume_at", 0.0)
+    assert screening.score_pending(conn) == 3                  # the failed call cost nothing
+    assert screening.score_pending(conn) == 0                  # the cap itself still holds
 
 
 def test_tailor_failure_and_timeout_alert(conn, fake_service):

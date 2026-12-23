@@ -1,4 +1,4 @@
-from jobpipeline.normalize import html_to_text, normalize_company, normalize_url
+from jobpipeline.normalize import html_to_text, location_covered, normalize_company, normalize_url
 
 
 def test_company_suffixes_and_punctuation():
@@ -22,3 +22,13 @@ def test_html_to_text_double_escaped():
 def test_html_to_text_opening_p_is_a_break():
     # Hacker News uses <p> as a separator with no closing tag
     assert html_to_text("A | B<p>Body").splitlines()[0] == "A | B"
+
+
+def test_location_covered_only_when_every_place_is_listed():
+    assert location_covered("Seattle", "Seattle, WA; Remote")
+    assert location_covered("Remote, US", "Remote (US)")
+    assert location_covered(None, "Seattle, WA")
+    assert not location_covered("Seattle, WA; Austin, TX", "Seattle, WA")
+    assert not location_covered("Remote, UK", "Remote, US")
+    assert not location_covered("New York, US", "US")
+    assert not location_covered("Seattle, WA", None)

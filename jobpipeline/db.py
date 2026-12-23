@@ -1,11 +1,13 @@
+import logging
 import os
 from pathlib import Path
 
 import psycopg
 from psycopg.rows import dict_row
 
-from .normalize import normalize_title
+from .normalize import location_covered, normalize_title
 
+log = logging.getLogger(__name__)
 SCHEMA = Path(__file__).resolve().parent.parent / "db" / "schema.sql"
 
 
@@ -25,22 +27,26 @@ CROSS_SOURCE_DEDUPE_DAYS = 45
 
 def insert_postings(conn: psycopg.Connection, postings: list[dict]) -> list[dict]:
     """Insert postings, skipping (a) URLs already present and (b) the same company + title
-    already seen from a *different* source recently (e.g. a Greenhouse job that Simplify also
-    lists under another link). Returns the rows actually inserted."""
-    inserted = []
+    in the same place already seen from a *different* source recently (e.g. a Greenhouse job that
+    Simplify also lists under another link). Rows we filtered out don't count: they must not hide
+    a posting that would pass. Returns the rows actually inserted."""
+    inserted, duplicates = [], 0
     with conn.cursor() as cur:
         for p in postings:
             p = {**p, "dedupe_key": f"{p['company']}|{normalize_title(p['title'])}",
                  "days": CROSS_SOURCE_DEDUPE_DAYS}
             cur.execute(
+                """SELECT location FROM postings
+                   WHERE dedupe_key = %(dedupe_key)s AND source <> %(source)s AND status <> 'filtered_out'
+                     AND first_seen_at > now() - make_interval(days => %(days)s)""", p)
+            if any(location_covered(p["location"], r["location"]) for r in cur.fetchall()):
+                duplicates += 1
+                continue
+            cur.execute(
                 """INSERT INTO postings (source, company, company_display, title, location, url,
                                          full_text, dedupe_key)
-                   SELECT %(source)s, %(company)s, %(company_display)s, %(title)s, %(location)s,
-                          %(url)s, %(full_text)s, %(dedupe_key)s
-                   WHERE NOT EXISTS (
-                       SELECT 1 FROM postings
-                       WHERE dedupe_key = %(dedupe_key)s AND source <> %(source)s
-                         AND first_seen_at > now() - make_interval(days => %(days)s))
+                   VALUES (%(source)s, %(company)s, %(company_display)s, %(title)s, %(location)s,
+                          %(url)s, %(full_text)s, %(dedupe_key)s)
                    ON CONFLICT (url) DO NOTHING
                    RETURNING id, source, company_display, title, location, url""",
                 p,
@@ -49,6 +55,8 @@ def insert_postings(conn: psycopg.Connection, postings: list[dict]) -> list[dict
             if row:
                 inserted.append(row)
     conn.commit()
+    if duplicates:
+        log.info("%d postings already listed by another source", duplicates)
     return inserted
 
 

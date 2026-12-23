@@ -15,9 +15,11 @@ CREATE TABLE IF NOT EXISTS postings (
     first_seen_at   timestamptz NOT NULL DEFAULT now(),
     status          text NOT NULL DEFAULT 'new'
 );
-ALTER TABLE postings ADD COLUMN IF NOT EXISTS dedupe_key text;           -- company|title, cross-source dedupe
+ALTER TABLE postings ADD COLUMN IF NOT EXISTS dedupe_key text;           -- company|title, cross-source dedupe (location checked too)
 ALTER TABLE postings ADD COLUMN IF NOT EXISTS fit_reasons text;          -- from the resume service
 ALTER TABLE postings ADD COLUMN IF NOT EXISTS scored_at timestamptz;
+ALTER TABLE postings ADD COLUMN IF NOT EXISTS score_failures integer NOT NULL DEFAULT 0;
+ALTER TABLE postings ADD COLUMN IF NOT EXISTS score_retry_at timestamptz; -- backoff after a failed /score
 ALTER TABLE postings ADD COLUMN IF NOT EXISTS fulltext_attempts integer NOT NULL DEFAULT 0;
 ALTER TABLE postings ADD COLUMN IF NOT EXISTS tailor_requested_at timestamptz;
 ALTER TABLE postings ADD COLUMN IF NOT EXISTS resume_path text;          -- tailored resume

@@ -25,9 +25,9 @@ Response `200`:
 { "fit_score": 82, "reasons": "one short paragraph, shown in the Discord match alert" }
 ```
 
-- `fit_score` must be a number from 0 to 100. Anything else is treated as a refusal.
+- `fit_score` must be a number from 0 to 100. Anything else (missing, `null`, text) is treated as a refusal.
 - Postings scoring at least `MATCH_THRESHOLD` (default 75) go to `/tailor`.
-- Screening sends at most `SCORE_DAILY_LIMIT` (default 300) calls per 24 hours and at most 20 per minute. Your service should still enforce its own spend cap.
+- Screening sends at most `SCORE_DAILY_LIMIT` (default 300) scored or refused calls per 24 hours and at most 20 per minute. Calls that fail (429, 5xx, timeout, unreadable reply) don't use up the limit; they are spaced out instead. Your service should still enforce its own spend cap.
 
 ## `POST /tailor` (asynchronous: queue it and return)
 
@@ -55,8 +55,9 @@ Response `200`:
 | Your response | Screening does |
 | --- | --- |
 | 2xx | uses the result |
-| 429 or 5xx, timeout, connection refused | leaves the posting as is and retries next loop; alerts once if this lasts 30+ minutes |
-| other 4xx | treats it as a refusal for that job: `/score` → `screened` with no score; `/tailor` → `tailor_failed` plus an alert |
+| 429 or 5xx, timeout, connection refused, non-JSON `/score` reply | leaves the posting as is and retries: `/score` after 1, 2, 4, 8, then every 15 minutes, `/tailor` next loop; alerts once if this lasts 30+ minutes. After a 5xx, timeout or non-JSON reply to `/score`, that posting also waits on its own (1 minute, doubling to 4 hours) so it can't hold up the others |
+| 401, 403, 405, or 404 on a `POST` | assumes a wrong URL or token: keeps the postings, alerts once, retries on the same schedule |
+| other 4xx | treats it as a refusal for that job: `/score` → `screened` with no score; `/tailor` → `tailor_failed`. Both alert |
 
 Send `429` while you're waiting out a usage-limit reset; that is exactly what it's for.
 

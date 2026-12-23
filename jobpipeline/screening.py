@@ -9,8 +9,8 @@ Every SCREEN_INTERVAL seconds:
   5. ask the resume service for a fit score             -> screened, or tailoring if >= threshold
   6. poll the resume service for finished tailoring     -> tailored / tailor_failed
 
-Stages 5-6 run only when RESUME_SERVICE_URL is set. If the service is down or rate-limited,
-postings stay where they are and are retried on the next loop.
+Stages 5-6 run only when RESUME_SERVICE_URL is set. If the service is down, rate-limited or
+rejects our token, postings stay where they are and scoring is retried with a growing delay.
 """
 import argparse
 import logging
@@ -62,6 +62,11 @@ SCORE_DAILY_LIMIT = int(os.environ.get("SCORE_DAILY_LIMIT", "300"))
 TAILOR_TIMEOUT_HOURS = 24
 BATCH = 20
 OUTAGE_ALERT_SECONDS = 30 * 60
+SCORE_BACKOFF_MAX = 15 * 60       # longest pause between /score tries while the service is failing
+JOB_BACKOFF_MAX_MINUTES = 4 * 60  # longest pause for one posting that keeps failing on its own
+
+_score_failures = 0               # consecutive failed /score calls, for the backoff
+_score_resume_at = 0.0            # time.monotonic() before which /score is not called
 
 
 def _score_calls_today(conn) -> int:
@@ -69,28 +74,52 @@ def _score_calls_today(conn) -> int:
                         ).fetchone()["n"]
 
 
+def _score_unavailable(conn, p: dict, call_id: int, e: resume_client.Unavailable) -> None:
+    """A failed call is not a score: give the daily cap its slot back, and back off instead."""
+    global _score_failures, _score_resume_at
+    conn.execute("DELETE FROM score_calls WHERE id = %s", (call_id,))
+    if isinstance(e, resume_client.JobError):
+        conn.execute(
+            """UPDATE postings SET score_failures = score_failures + 1,
+                   score_retry_at = now() + make_interval(mins => LEAST(%s, power(2, LEAST(score_failures, 10))::int))
+               WHERE id = %s""", (JOB_BACKOFF_MAX_MINUTES, p["id"]))
+    conn.commit()
+    _score_failures += 1
+    delay = min(60 * 2 ** min(_score_failures - 1, 10), SCORE_BACKOFF_MAX)
+    _score_resume_at = time.monotonic() + delay
+    log.warning("/score unavailable, next try in %d s: %s", delay, e)
+
+
 def score_pending(conn) -> int:
+    global _score_failures
+    if time.monotonic() < _score_resume_at:
+        return 0
     budget = min(BATCH, SCORE_DAILY_LIMIT - _score_calls_today(conn))
     if budget <= 0:
         return 0
     rows = conn.execute(
         """SELECT * FROM postings WHERE status = 'pending_score'
              AND (full_text IS NOT NULL OR fulltext_attempts >= %s)
+             AND (score_retry_at IS NULL OR score_retry_at <= now())
            ORDER BY first_seen_at LIMIT %s""", (fulltext.MAX_ATTEMPTS, budget)).fetchall()
-    done = 0
+    done, refused = 0, []
     for p in rows:
-        conn.execute("INSERT INTO score_calls DEFAULT VALUES")
+        # Recorded before the call so a crash mid-call still counts against the cap.
+        call_id = conn.execute("INSERT INTO score_calls DEFAULT VALUES RETURNING id").fetchone()["id"]
         conn.commit()
         try:
             score, reasons = resume_client.score(p)
         except resume_client.Unavailable as e:
-            log.warning("resume service unavailable for /score, retrying next loop: %s", e)
+            _score_unavailable(conn, p, call_id, e)
             break
         except resume_client.Rejected as e:
+            _score_failures = 0
+            refused.append(e)
             conn.execute("UPDATE postings SET status = 'screened', fit_reasons = %s, scored_at = now() "
                          "WHERE id = %s", (f"score rejected: {e}", p["id"]))
             conn.commit()
             continue
+        _score_failures = 0
         p = {**p, "fit_score": score, "fit_reasons": reasons}
         is_match = score >= MATCH_THRESHOLD
         conn.execute(
@@ -103,6 +132,8 @@ def score_pending(conn) -> int:
             notify.match(p)
             send_tailor_request(conn, p)
         done += 1
+    if refused:
+        notify.alert(f"Resume service gave no score for {len(refused)} posting(s); last reason: {refused[-1]}")
     return done
 
 
@@ -178,6 +209,10 @@ def screen_once(conn) -> dict:
         stats["scored"] = score_pending(conn)
         stats["tailoring_finished"] = poll_tailoring(conn)
         rc = resume_client
+        for endpoint in rc.config_errors.keys() - rc.config_alerted:
+            notify.alert(f"Resume service answered {rc.config_errors[endpoint]} to {endpoint}: check "
+                         "RESUME_SERVICE_URL and RESUME_SERVICE_TOKEN. Affected postings are kept and retried.")
+            rc.config_alerted.add(endpoint)
         if rc.down_since and not rc.outage_alerted and time.time() - rc.down_since > OUTAGE_ALERT_SECONDS:
             notify.alert("Resume service unreachable or rate-limited for 30+ min; scoring and tailoring are paused.")
             rc.outage_alerted = True

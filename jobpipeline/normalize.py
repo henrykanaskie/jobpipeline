@@ -42,6 +42,16 @@ def html_to_text(raw: str | None) -> str:
     return re.sub(r"\n\s*\n+", "\n\n", s).strip()
 
 
+def location_covered(new: str | None, existing: str | None) -> bool:
+    """True if every place in `new` is already named by `existing`, e.g. 'Seattle' by
+    'Seattle, WA; Remote'. Leans towards False: a duplicate is cheaper than a lost job."""
+    def places(loc):
+        parts = (frozenset(re.findall(r"[^\W_]+", p)) for p in re.split(r"[;|]", (loc or "").lower()))
+        return [p for p in parts if p]
+    have = places(existing)
+    return all(any(p <= h for h in have) for p in places(new))
+
+
 def normalize_title(title: str) -> str:
     """'Software Engineer, New Grad (2027)' -> 'software engineer new grad 2027'."""
     return " ".join(re.sub(r"[^a-z0-9 ]+", " ", title.lower()).split())
