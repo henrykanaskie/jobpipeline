@@ -282,16 +282,18 @@ def test_nul_bytes_in_a_page_are_dropped():
 
 
 def test_errors_wait_before_the_next_try_and_outages_are_free(conn, monkeypatch):
-    _pending(conn, "https://down/1", "https://err/1", "https://js/1")
-
     def fetch(sess, url, limiter):
         if "js" in url:
             return "short"
         raise requests.ConnectionError("no route") if "down" in url else requests.ReadTimeout("slow")
     monkeypatch.setattr(fulltext, "fetch_text", fetch)
+    _pending(conn, "https://down/1")
     for _ in range(3):
         fulltext.fill_missing(conn)
     assert _row(conn, "https://down/1") == {"full_text": None, "n": 0, "waits": True}
+    _pending(conn, "https://err/1", "https://js/1")
+    for _ in range(3):
+        fulltext.fill_missing(conn)
     assert _row(conn, "https://err/1") == {"full_text": None, "n": 1, "waits": True}
     assert _row(conn, "https://js/1") == {"full_text": None, "n": 3, "waits": False}   # answered: nothing to wait for
     # a site still unreachable after a day uses up attempts, so its postings get scored in the end
@@ -299,3 +301,50 @@ def test_errors_wait_before_the_next_try_and_outages_are_free(conn, monkeypatch)
         conn.execute("UPDATE postings SET fulltext_retry_at = NULL, first_seen_at = now() - interval '2 days'")
         fulltext.fill_missing(conn)
     assert _row(conn, "https://down/1")["n"] == 3
+
+
+def test_dead_site_uses_up_attempts_when_others_answer(conn, monkeypatch):
+    _pending(conn, "https://down/1", "https://ok/1", "https://badcert/1")
+
+    def fetch(sess, url, limiter):
+        if "ok" in url:
+            return "x" * 300
+        raise requests.exceptions.SSLError("expired") if "badcert" in url else requests.ConnectionError("no such host")
+    monkeypatch.setattr(fulltext, "fetch_text", fetch)
+    assert fulltext.fill_missing(conn) == 1
+    assert _row(conn, "https://down/1")["n"] == 1 and _row(conn, "https://badcert/1")["n"] == 1
+
+
+def test_a_pass_stops_when_nothing_can_be_reached(conn, monkeypatch):
+    _pending(conn, *(f"https://down{i}/1" for i in range(10)))
+    tried = []
+
+    def fetch(sess, url, limiter):
+        tried.append(url)
+        raise requests.ConnectTimeout("no route")
+    monkeypatch.setattr(fulltext, "fetch_text", fetch)
+    fulltext.fill_missing(conn)
+    assert len(tried) == fulltext.MAX_UNREACHABLE
+    fulltext.fill_missing(conn)
+    assert len(set(tried)) == 10            # the first ones wait; the others get their turn
+
+
+def test_icon_titles_are_not_the_page_title():
+    icon = "<svg><title>Sign in</title></svg>"
+    for html in (f"<title>\nEngineer | X Inc.\n</title><body>{icon}</body>", f"{icon}<title>Engineer</title>"):
+        p = fulltext._Page(html)
+        assert p.title().startswith("Engineer") and "Sign" not in p.title()
+        fulltext.check_blocked("https://a.com/1", html, p)
+
+
+def test_host_that_changes_its_dns_answer_is_refused(local_site, monkeypatch):
+    base, seen = local_site
+    port, real, answers = int(base.rsplit(":", 1)[1]), socket.getaddrinfo, ["93.184.216.34"]
+
+    def resolve(host, *a, **k):          # public for the check, localhost for the connection
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (answers.pop(), port))] if answers \
+            else real("127.0.0.1", port, type=socket.SOCK_STREAM)
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    with pytest.raises(fulltext.Blocked, match="private"):
+        fulltext.fetch_text(fulltext.page_session(), f"http://rebind.example:{port}/1")
+    assert answers == [] and seen == []

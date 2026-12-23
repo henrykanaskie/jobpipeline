@@ -9,8 +9,8 @@ Workday). Runs only on postings that already passed the pre-filter, so the volum
   description does.
 - Nothing is stored unless at least MIN_TEXT_CHARS of text came out.
 - Links into our own network are refused; so is anything past MAX_HTML_BYTES.
-- After an error the page is tried again in 15 minutes, then 2 hours. Not reaching the site at all
-  doesn't count as an attempt on the posting's first day.
+- After an error the page is tried again in 15 minutes, then 2 hours. If no site at all
+  can be reached the problem is probably ours, and doesn't count as an attempt on the posting's first day.
 - Short timeout, at most one immediate retry, and at least PER_HOST_INTERVAL seconds between requests
   to the same host.
 """
@@ -26,6 +26,7 @@ from urllib.parse import urlsplit
 import psycopg
 import requests
 from requests.adapters import HTTPAdapter
+from urllib3 import HTTPConnectionPool, HTTPSConnectionPool
 
 from . import http
 from .normalize import collapse_space, html_to_text
@@ -40,7 +41,8 @@ MIN_INTERVAL = 1.0            # seconds between any two requests
 MAX_HTML_BYTES = 3_000_000
 READ_DEADLINE = 60.0          # seconds for a whole page body; TIMEOUT only limits each read
 RETRY_DELAYS_MINUTES = (15, 120)   # wait after the first and second failed attempt
-UNREACHABLE_GRACE_HOURS = 24  # connection errors don't use up attempts while a posting is newer than this
+UNREACHABLE_GRACE_HOURS = 24  # an outage doesn't use up attempts while a posting is newer than this
+MAX_UNREACHABLE = 5           # stop the pass after this many sites in a row can't be reached
 
 _LOGIN_PATH = re.compile(r"/(login|log-in|signin|sign-in|sign_in|auth|sso|oauth2?)(\.\w+)?(?=/|$)|/session/new(?=/|$)", re.I)
 _LOGIN_HOSTS = {"accounts.google.com", "login.microsoftonline.com"}
@@ -111,6 +113,7 @@ class _Page(HTMLParser):
         self.ld_json: list[str] = []
         self.raw: str | None = None             # "ld", "skip" while in <script>/<style>
         self.has_password = False
+        self.first_title: str | None = None
         self.feed(html)
         self.close()
 
@@ -136,6 +139,9 @@ class _Page(HTMLParser):
     def _move(self, tag, step):
         if tag in self.BREAKS:
             self.chunks.append(("\n", self.inside))
+        if tag == "title" and step < 0 and self.first_title is None and not self.inside & self.HIDDEN:
+            self.first_title = collapse_space("".join(t for t, inside in self.chunks if "title" in inside
+                                                      and not inside & self.HIDDEN))
         if tag in self.depth:
             self.depth[tag] = max(0, self.depth[tag] + step)
             self.inside = frozenset(t for t, n in self.depth.items() if n)
@@ -147,7 +153,8 @@ class _Page(HTMLParser):
             self.chunks.append((data, self.inside))
 
     def title(self) -> str:
-        return collapse_space("".join(t for t, inside in self.chunks if "title" in inside))
+        """The page's own title, not that of an icon (<svg> has <title> too)."""
+        return self.first_title or ""
 
     def text(self) -> str:
         """The page's <main>, else its <article>s, else the body without navigation and forms."""
@@ -215,9 +222,39 @@ class PrivateAddress(requests.exceptions.InvalidURL):
     """The link points into our own network, e.g. another container or the host."""
 
 
+def _is_public(address: str) -> bool:
+    ip = ipaddress.ip_address(address.split("%")[0])
+    return (getattr(ip, "ipv4_mapped", None) or ip).is_global
+
+
+def _checked(connection_cls):
+    """The connection class, but refusing a private peer before anything is sent. Catches a host
+    whose DNS answer changed since PublicOnlyAdapter looked it up."""
+    class Checked(connection_cls):
+        def _new_conn(self):
+            sock = super()._new_conn()
+            if not _is_public(sock.getpeername()[0]):
+                sock.close()
+                raise PrivateAddress(f"{self.host} is a private address")
+            return sock
+    return Checked
+
+
+class _HTTPPool(HTTPConnectionPool):
+    ConnectionCls = _checked(HTTPConnectionPool.ConnectionCls)
+
+
+class _HTTPSPool(HTTPSConnectionPool):
+    ConnectionCls = _checked(HTTPSConnectionPool.ConnectionCls)
+
+
 class PublicOnlyAdapter(HTTPAdapter):
     """Refuses requests to private addresses. Links come from feeds anyone can post to, and
     redirects pass through here too."""
+    def init_poolmanager(self, *args, **kw):
+        super().init_poolmanager(*args, **kw)
+        self.poolmanager.pool_classes_by_scheme = {"http": _HTTPPool, "https": _HTTPSPool}
+
     def send(self, request, *args, **kw):
         parts = urlsplit(request.url)
         try:
@@ -225,8 +262,7 @@ class PublicOnlyAdapter(HTTPAdapter):
         except (OSError, UnicodeError) as e:
             raise requests.ConnectionError(f"can't resolve {parts.hostname}: {e}", request=request) from e
         for *_, addr in found:
-            ip = ipaddress.ip_address(addr[0].split("%")[0])
-            if not (getattr(ip, "ipv4_mapped", None) or ip).is_global:
+            if not _is_public(addr[0]):
                 raise PrivateAddress(f"{parts.hostname} is a private address", request=request)
         return super().send(request, *args, **kw)
 
@@ -289,6 +325,7 @@ def fill_missing(conn, limit: int = 20, limiter: RateLimiter | None = None) -> i
            ORDER BY first_seen_at LIMIT %s""", (UNREACHABLE_GRACE_HOURS, MAX_ATTEMPTS, limit)).fetchall()
     conn.commit()             # don't hold a transaction open while fetching
     sess, got = page_session(), 0
+    unreachable, in_a_row, reached = [], 0, False
     limiter = limiter or RateLimiter()
     for r in rows:
         attempts, text, failed = "fulltext_attempts + 1", "", False
@@ -299,12 +336,18 @@ def fill_missing(conn, limit: int = 20, limiter: RateLimiter | None = None) -> i
             attempts = str(MAX_ATTEMPTS)     # don't retry a login wall or challenge
         except requests.ConnectionError as e:
             log.info("can't reach %s: %s", r["url"], e)
-            failed = True
-            if r["recent"]:                  # perhaps our own network: an outage must not cost attempts
-                attempts = "fulltext_attempts"
+            if isinstance(e, requests.exceptions.SSLError):
+                failed = True      # it answered, with a bad certificate
+            else:
+                unreachable.append(r)
+                in_a_row += 1
+                if in_a_row >= MAX_UNREACHABLE:
+                    break
+                continue
         except Exception as e:
             log.info("full text failed for %s: %s", r["url"], e)
             failed = True
+        in_a_row, reached = 0, True
         ok = len(text) >= MIN_TEXT_CHARS
         try:
             _store(conn, r["id"], text if ok else None, attempts, failed)
@@ -314,6 +357,9 @@ def fill_missing(conn, limit: int = 20, limiter: RateLimiter | None = None) -> i
             _store(conn, r["id"], None, "fulltext_attempts + 1", True)
             ok = False
         got += ok
+    for r in unreachable:        # if other sites answered it's the site; if none did, maybe our own network
+        free = r["recent"] and not reached
+        _store(conn, r["id"], None, "fulltext_attempts" if free else "fulltext_attempts + 1", True)
     return got
 
 
