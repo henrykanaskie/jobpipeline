@@ -33,3 +33,15 @@ carpet:
 #   # should be, are read by a second pass (about 15% more of the thread kept).
 #   # Set strict to skip anything that does not name its role in the header:
 #   - {token: whoishiring, strict: true}
+#
+# careers: a company's own career page, for companies without a board on a source above.
+#   # Uses the page's Greenhouse, Lever or Ashby board if it links to one, else its JobPosting
+#   # data, else follows likely job links. Obeys robots.txt; skips logins and bot challenges;
+#   # can't read pages that need JavaScript. Finding no jobs counts as a failure.
+#   # max_postings (default 100) caps postings; max_pages (default 30, at most 150) caps page
+#   # requests per crawl, 2 s or more apart. Details: docs/careers-and-dump.md
+#   - {token: acme, company: Acme, url: "https://acme.com/careers"}
+#   - {token: globex, company: Globex, url: "https://careers.globex.com/jobs", max_postings: 50, max_pages: 10}
+#
+# To see what a config finds without a database:
+#   python -m jobpipeline.dump --sources config/sources.yaml --only careers > jobs.jsonl

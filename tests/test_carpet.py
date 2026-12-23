@@ -3,7 +3,6 @@ from datetime import datetime, timezone
 import pytest
 
 from jobpipeline.sources import carpet
-from jobpipeline.sources._common import TooManyBadRecords
 
 NOW = datetime(2026, 11, 12, 23, 30, tzinfo=timezone.utc)
 
@@ -68,11 +67,9 @@ def test_one_bad_record_does_not_block_the_feed():
     assert len(rows) == 8
 
 
-def test_many_bad_records_raise():
-    with pytest.raises(TooManyBadRecords, match="3 of 10"):
-        carpet.parse(_feed(jobs=_jobs(10, i1="x", i2="x", i3="x")), {"token": "c"}, now=NOW)
-    with pytest.raises(TooManyBadRecords):
-        carpet.parse(_feed(jobs=["not a dict"]), {"token": "c"}, now=NOW)
+def test_only_bad_records_raise():
+    with pytest.raises(ValueError, match="2 malformed records"):
+        carpet.parse(_feed(jobs=[*_jobs(1, i0="x"), "not a dict"]), {"token": "c"}, now=NOW)
 
 
 def test_text_postgres_refuses_is_cleaned():

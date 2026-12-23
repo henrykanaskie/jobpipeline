@@ -12,7 +12,7 @@ The feed has no descriptions; Screening fetches them for postings that pass the 
 """
 from datetime import datetime, timedelta, timezone
 
-from ._common import parse_each, posting
+from ._common import each, posting
 
 NAME = "carpet"
 DEFAULT_URL = "https://crawler.carsonsecrest.me/data.json"
@@ -49,7 +49,7 @@ def parse(payload: dict, board: dict, now: datetime | None = None) -> list[dict]
     tracks = set(board.get("tracks") or [])
     oldest = now - timedelta(days=board["max_age_days"]) if board.get("max_age_days") else None
 
-    def parse_one(j: dict) -> dict | None:
+    def build(j):
         if tracks and j.get("track") not in tracks:
             return None
         if board.get("new_grad_only") and not j.get("new_grad"):
@@ -61,4 +61,4 @@ def parse(payload: dict, board: dict, now: datetime | None = None) -> list[dict]
         # source keeps the upstream ATS, e.g. "carpet/workday"
         return posting(f"{NAME}/{j.get('source', 'unknown')}", j["company"], j["title"],
                        j.get("location"), j["absolute_url"], None)
-    return parse_each(NAME, payload.get("jobs", []), parse_one)
+    return each(NAME, payload.get("jobs", []), build)

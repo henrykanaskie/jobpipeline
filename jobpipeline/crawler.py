@@ -9,16 +9,10 @@ import os
 import time
 
 from . import config, db, http, notify
-from .sources import SOURCES
+from .sources import SOURCES, fetch_payload
 
 log = logging.getLogger("crawler")
 PAUSE_BETWEEN_BOARDS = 1.0   # seconds; be polite to public APIs
-
-
-def fetch_payload(sess, source_mod, board: dict):
-    if hasattr(source_mod, "fetch"):
-        return source_mod.fetch(sess, board)
-    return http.get_json(sess, source_mod.url(board))
 
 
 def crawl_board(conn, session, source_mod, board: dict) -> list[dict]:
