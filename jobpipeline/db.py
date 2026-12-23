@@ -22,6 +22,15 @@ def migrate(conn: psycopg.Connection) -> None:
     conn.commit()
 
 
+# SQL condition on `postings p`: hidden because of an application. That is the posting's own
+# application, or another one at the same company: a submitted one for APPLIED_WINDOW_DAYS, one
+# being filled in while it is moving. If that crashed or was handed back, the company is back in view.
+APPLIED_WINDOW_DAYS = int(os.environ.get("APPLIED_WINDOW_DAYS") or 180)
+APPLIED = f"""EXISTS (
+    SELECT 1 FROM applications a WHERE a.posting_id = p.id OR (a.company = p.company AND (
+        (a.status = 'submitted' AND a.submitted_at > now() - interval '{APPLIED_WINDOW_DAYS} days')
+        OR (a.status IN ('in_progress', 'captcha_wait') AND a.updated_at > now() - interval '1 day'))))"""
+
 CROSS_SOURCE_DEDUPE_DAYS = 45
 
 

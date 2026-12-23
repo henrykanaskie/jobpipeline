@@ -42,8 +42,8 @@ def service(monkeypatch):
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     monkeypatch.setenv("RESUME_SERVICE_URL", f"http://127.0.0.1:{httpd.server_port}")
     monkeypatch.setenv("RESUME_SERVICE_TOKEN", "test-token")
-    monkeypatch.setattr(resume_client, "down_since", None)
-    monkeypatch.setattr(resume_client, "outage_alerted", False)
+    monkeypatch.setattr(resume_client, "down_since", {})
+    monkeypatch.setattr(resume_client, "outage_alerted", set())
     monkeypatch.setattr(resume_client, "config_errors", {})
     monkeypatch.setattr(resume_client, "config_alerted", set())
     monkeypatch.setattr(screening, "_score_failures", 0)
@@ -176,3 +176,57 @@ def test_malformed_tailor_status_does_not_crash_or_block(conn, service, body):
                                         {"status": "done", "resume_path": "r.pdf", "summary": {"changed": 1}})
     assert screening.poll_tailoring(conn) == 1
     assert _statuses(conn) == {"0": "tailoring", "1": "tailored"}
+
+
+def _set_requested(conn):
+    conn.execute("UPDATE postings SET tailor_requested_at = now()")
+    conn.commit()
+
+
+def test_rate_limited_scoring_alerts_even_while_tailoring_works(conn, service, clock):
+    _add(conn, 2)
+    conn.execute("UPDATE postings SET status = 'tailoring', tailor_requested_at = now() WHERE url = 'https://a/1'")
+    conn.commit()
+    service.reply = lambda m, path, b: (429, "wait") if path == "/score" else (200, {"status": "running"})
+    screening.screen_once(conn)
+    assert service.alerts == [] and list(resume_client.down_since) == ["POST /score"]
+    resume_client.down_since["POST /score"] -= screening.OUTAGE_ALERT_SECONDS + 1
+    screening.screen_once(conn)
+    screening.screen_once(conn)
+    assert len(service.alerts) == 1 and "POST /score" in service.alerts[0]
+    service.reply = lambda *a: (200, {"fit_score": 10})
+    clock["t"] += screening.SCORE_BACKOFF_MAX
+    screening.screen_once(conn)
+    assert resume_client.down_since == {} and resume_client.outage_alerted == set()
+
+
+def test_a_job_whose_status_always_fails_does_not_block_the_others(conn, service):
+    _add(conn, 4, "tailoring")
+    _set_requested(conn)
+    bad = str(conn.execute("SELECT id FROM postings WHERE url = 'https://a/0'").fetchone()["id"])
+    service.reply = lambda m, path, b: (500, "boom") if bad in path else (200, {"status": "done", "resume_path": "r"})
+    assert screening.poll_tailoring(conn) == 3
+    assert _statuses(conn) == {"0": "tailoring", "1": "tailored", "2": "tailored", "3": "tailored"}
+
+
+@pytest.mark.parametrize("requested, answer, calls", [(True, 500, 3), (True, 503, 1), (False, 500, 3), (False, 429, 1)])
+def test_failing_tailor_calls_stop_the_pass(conn, service, requested, answer, calls):
+    _add(conn, 6, "tailoring")
+    if requested:
+        _set_requested(conn)
+    service.reply = lambda *a: (answer, "no")
+    screening.poll_tailoring(conn)
+    assert service.count("/tailor") == calls and set(_statuses(conn).values()) == {"tailoring"}
+
+
+def test_tailor_request_that_keeps_failing_times_out_from_the_score(conn, service):
+    _add(conn, 2, "tailoring")
+    conn.execute("UPDATE postings SET scored_at = now() - interval '25 hours'")
+    conn.commit()
+    service.reply = lambda *a: (503, "off")              # whole service off: matches are kept
+    screening.poll_tailoring(conn)
+    assert set(_statuses(conn).values()) == {"tailoring"}
+    service.reply = lambda m, path, b: (500, "boom") if (b or {}).get("company") == "C0" else (202, {})
+    screening.poll_tailoring(conn)
+    assert _statuses(conn) == {"0": "tailor_failed", "1": "tailoring"}
+    assert len(service.alerts) == 1 and "C0" in service.alerts[0]

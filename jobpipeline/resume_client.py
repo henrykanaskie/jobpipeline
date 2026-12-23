@@ -8,9 +8,14 @@ import time
 
 import requests
 
-# Outage tracking so Screening can alert once when the service has been down too long.
-down_since: float | None = None
-outage_alerted = False
+from .normalize import clean_text
+
+STATUS_TIMEOUT = 15       # seconds; GET /tailor only looks something up
+
+# Outage tracking per endpoint, so Screening can alert once when one has been down too long.
+# Per endpoint because /tailor can be answering while /score waits out a usage limit.
+down_since: dict[str, float] = {}
+outage_alerted: set[str] = set()
 # Endpoints currently answering "wrong token or URL" -> the error. Screening alerts once per entry.
 config_errors: dict[str, str] = {}
 config_alerted: set[str] = set()
@@ -41,17 +46,18 @@ def _call(method: str, path: str, body: dict | None = None) -> requests.Response
     headers = {}
     if token := os.environ.get("RESUME_SERVICE_TOKEN"):
         headers["Authorization"] = f"Bearer {token}"
-    global down_since, outage_alerted
     endpoint = f"{method} /{path.split('/')[1]}"
     try:
-        r = requests.request(method, base + path, json=body, headers=headers, timeout=120)
+        r = requests.request(method, base + path, json=body, headers=headers,
+                             timeout=STATUS_TIMEOUT if method == "GET" else 120)
     except requests.RequestException as e:
-        down_since = down_since or time.time()
+        down_since.setdefault(endpoint, time.time())
         raise (JobError if isinstance(e, requests.ReadTimeout) else Unavailable)(str(e)) from e
     if r.status_code == 429 or r.status_code >= 500:
-        down_since = down_since or time.time()
+        down_since.setdefault(endpoint, time.time())
         raise (Unavailable if r.status_code in (429, 503) else JobError)(f"HTTP {r.status_code}: {r.text[:200]}")
-    down_since, outage_alerted = None, False
+    down_since.pop(endpoint, None)
+    outage_alerted.discard(endpoint)
     # A 404 on GET /tailor/{job_id} is about that job; on a POST the endpoint itself is missing.
     if r.status_code in (401, 403, 405) or (r.status_code == 404 and method == "POST"):
         config_errors[endpoint] = f"HTTP {r.status_code}"
@@ -71,7 +77,7 @@ def _json(r: requests.Response):
 
 
 def _text(v) -> str:
-    return str(v or "").replace("\x00", "")     # Postgres rejects NUL in text
+    return clean_text(str(v or ""))
 
 
 def _job(p: dict) -> dict:

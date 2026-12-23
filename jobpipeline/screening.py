@@ -2,7 +2,8 @@
 
 Every SCREEN_INTERVAL seconds:
   0. applications in captcha_wait for 30+ min           -> needs_manual
-  1. postings from companies already in `applications` -> skipped_applied
+  1. postings from companies you applied to lately     -> skipped_applied (undone if the
+                                                           application is never submitted)
   2. postings failing the keyword pre-filter            -> filtered_out
   3. the rest                                           -> pending_score
   4. fetch descriptions missing from the source feed
@@ -16,23 +17,42 @@ import argparse
 import logging
 import os
 import time
+from pathlib import Path
 
 from . import config, db, fulltext, notify, prefilter, resume_client
 
 log = logging.getLogger("screening")
 
 
+REOPEN_DAYS = 30        # older postings stay hidden when an application falls through or preferences change
+
+
 def skip_applied(conn) -> int:
+    reopened = conn.execute(
+        f"""UPDATE postings p SET status = 'new' WHERE p.status = 'skipped_applied'
+              AND p.first_seen_at > now() - make_interval(days => %s) AND NOT {db.APPLIED}""", (REOPEN_DAYS,)).rowcount
     cur = conn.execute(
-        """UPDATE postings p SET status = 'skipped_applied'
-           WHERE p.status IN ('new', 'pending_score')
-             AND EXISTS (SELECT 1 FROM applications a WHERE a.company = p.company)""")
+        f"""UPDATE postings p SET status = 'skipped_applied'
+            WHERE p.status IN ('new', 'pending_score') AND {db.APPLIED}""")
     conn.commit()
+    if reopened:
+        log.info("%d postings back in play: their company's application wasn't submitted", reopened)
     return cur.rowcount
 
 
+_last_prefs: dict | None = None
+
+
 def apply_prefilter(conn, prefs: dict) -> tuple[int, int]:
+    """New postings go to pending_score or filtered_out. After an edit to the preferences (and on
+    start), recent filtered_out postings are checked again too."""
+    global _last_prefs
     rows = conn.execute("SELECT id, title, location FROM postings WHERE status = 'new'").fetchall()
+    if prefs != _last_prefs:
+        again = conn.execute("""SELECT id, title, location FROM postings WHERE status = 'filtered_out'
+                                  AND first_seen_at > now() - make_interval(days => %s)""", (REOPEN_DAYS,)).fetchall()
+        rows += [r for r in again if prefilter.passes(r["title"], r["location"], prefs)]
+        _last_prefs = prefs
     keep, drop = [], []
     for r in rows:
         (keep if prefilter.passes(r["title"], r["location"], prefs) else drop).append(r["id"])
@@ -60,6 +80,7 @@ def expire_captchas(conn) -> int:
 MATCH_THRESHOLD = float(os.environ.get("MATCH_THRESHOLD", "75"))
 SCORE_DAILY_LIMIT = int(os.environ.get("SCORE_DAILY_LIMIT", "300"))
 TAILOR_TIMEOUT_HOURS = 24
+MAX_JOB_ERRORS = 3                # per pass; one job's 5xx doesn't stop the others, a run of them does
 BATCH = 20
 OUTAGE_ALERT_SECONDS = 30 * 60
 SCORE_BACKOFF_MAX = 15 * 60       # longest pause between /score tries while the service is failing
@@ -137,39 +158,49 @@ def score_pending(conn) -> int:
     return done
 
 
-def send_tailor_request(conn, p: dict) -> bool:
-    """Ask the resume service to tailor. On failure tailor_requested_at stays NULL and
-    poll_tailoring re-sends it next loop (the score is kept; no second /score call)."""
+def send_tailor_request(conn, p: dict) -> resume_client.Unavailable | None:
+    """Ask the resume service to tailor. If it is unavailable tailor_requested_at stays NULL and
+    poll_tailoring re-sends it next loop (the score is kept; no second /score call).
+    Returns that error, or None once the service has answered."""
     try:
         resume_client.request_tailoring(p)
     except resume_client.Unavailable as e:
         log.warning("tailor request failed, will retry: %s", e)
-        return False
+        return e
     except resume_client.Rejected as e:
         conn.execute("UPDATE postings SET status = 'tailor_failed', tailor_error = %s WHERE id = %s",
                      (str(e), p["id"]))
         conn.commit()
         notify.alert(f"Resume service refused to tailor {p['company_display']} · {p['title']}: {e}")
-        return False
+        return None
     conn.execute("UPDATE postings SET tailor_requested_at = now() WHERE id = %s", (p["id"],))
     conn.commit()
-    return True
+    return None
 
 
 def poll_tailoring(conn) -> int:
+    # Random order, so jobs that always fail can't keep the ones behind them from being reached.
+    errors, failing = 0, []
     for p in conn.execute("SELECT * FROM postings WHERE status = 'tailoring' AND tailor_requested_at IS NULL "
-                          "LIMIT %s", (BATCH,)).fetchall():
-        if not send_tailor_request(conn, p) and resume_client.configured():
-            break
+                          "ORDER BY random() LIMIT %s", (BATCH,)).fetchall():
+        if e := send_tailor_request(conn, p):
+            if not isinstance(e, resume_client.JobError):
+                break                        # the whole service is down, busy or misconfigured
+            failing.append(p["id"])
+            if len(failing) >= MAX_JOB_ERRORS:
+                break
     rows = conn.execute("SELECT * FROM postings WHERE status = 'tailoring' AND tailor_requested_at IS NOT NULL "
-                        "ORDER BY tailor_requested_at LIMIT %s", (BATCH,)).fetchall()
+                        "ORDER BY random() LIMIT %s", (BATCH,)).fetchall()
     finished = 0
     for p in rows:
         try:
             st = resume_client.tailoring_status(str(p["id"]))
         except resume_client.Unavailable as e:
             log.warning("resume service unavailable for status, retrying next loop: %s", e)
-            break
+            errors += 1
+            if not isinstance(e, resume_client.JobError) or errors >= MAX_JOB_ERRORS:
+                break
+            continue
         except resume_client.Rejected as e:
             st = {"status": "failed", "error": str(e)}
         state = st.get("status")
@@ -186,18 +217,48 @@ def poll_tailoring(conn) -> int:
             continue
         conn.commit()
         finished += 1
-    # Never fail silently: anything stuck for a day is surfaced.
+    # Never fail silently: anything stuck for a day is surfaced. A request that was never accepted
+    # counts from the score, but only if this job's own request just failed: when the whole service
+    # is off, the outage alert covers it and the matches are kept.
     stuck = conn.execute(
         """UPDATE postings SET status = 'tailor_failed', tailor_error = 'timed out waiting for resume service'
-           WHERE status = 'tailoring' AND tailor_requested_at < now() - make_interval(hours => %s)
-           RETURNING company_display, title""", (TAILOR_TIMEOUT_HOURS,)).fetchall()
+           WHERE status = 'tailoring'
+             AND (tailor_requested_at < now() - make_interval(hours => %(h)s)
+                  OR (id = ANY(%(failing)s) AND scored_at < now() - make_interval(hours => %(h)s)))
+           RETURNING company_display, title""", {"h": TAILOR_TIMEOUT_HOURS, "failing": failing}).fetchall()
     conn.commit()
     for p in stuck:
         notify.alert(f"Tailoring timed out after {TAILOR_TIMEOUT_HOURS}h: {p['company_display']} · {p['title']}")
     return finished + len(stuck)
 
 
+BACKUP_MAX_AGE_HOURS = 36
+BACKUP_GRACE_SECONDS = 60 * 60      # time for the first backup of a new install to appear
+_started = time.monotonic()
+_backup_alerted = False
+
+
+def check_backups() -> None:
+    """Alert once when the newest dump in BACKUP_DIR is too old (scripts/backup.sh failing or not running)."""
+    global _backup_alerted
+    if not (folder := os.environ.get("BACKUP_DIR")):
+        return
+    newest = max((f.stat().st_mtime for f in Path(folder).glob("jobs-*.sql.gz")), default=None)
+    if newest is None:
+        stale = time.monotonic() - _started > BACKUP_GRACE_SECONDS
+    else:
+        stale = time.time() - newest > BACKUP_MAX_AGE_HOURS * 3600
+    if stale and not _backup_alerted:
+        notify.alert(f"No database backup in the last {BACKUP_MAX_AGE_HOURS} hours: check `docker compose logs backup`."
+                     if newest else "No database backup exists: check `docker compose logs backup`.")
+    _backup_alerted = stale
+
+
 def screen_once(conn) -> dict:
+    try:
+        check_backups()
+    except OSError as e:
+        log.warning("can't check the backups: %s", e)
     expired = expire_captchas(conn)
     if expired:
         notify.alert(f"{expired} application(s) timed out on CAPTCHA -> needs_manual")
@@ -213,9 +274,11 @@ def screen_once(conn) -> dict:
             notify.alert(f"Resume service answered {rc.config_errors[endpoint]} to {endpoint}: check "
                          "RESUME_SERVICE_URL and RESUME_SERVICE_TOKEN. Affected postings are kept and retried.")
             rc.config_alerted.add(endpoint)
-        if rc.down_since and not rc.outage_alerted and time.time() - rc.down_since > OUTAGE_ALERT_SECONDS:
-            notify.alert("Resume service unreachable or rate-limited for 30+ min; scoring and tailoring are paused.")
-            rc.outage_alerted = True
+        down = {e for e, since in rc.down_since.items() if time.time() - since > OUTAGE_ALERT_SECONDS}
+        if new := down - rc.outage_alerted:
+            notify.alert(f"Resume service failing or rate-limited for 30+ min on {', '.join(sorted(new))}; "
+                         "that work is paused and will be retried.")
+            rc.outage_alerted |= new
     return stats
 
 
