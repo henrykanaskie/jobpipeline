@@ -19,6 +19,7 @@
   td.score { font-variant-numeric:tabular-nums; width:3em; }
   a { color:var(--accent); text-decoration:none; }
   .sub { color:var(--muted); font-size:13px; }
+  .no-fit .fit { display:none; }
   @media (max-width:640px) { .hide-sm { display:none; } }
 </style>
 </head>
@@ -30,27 +31,31 @@
   <span id="meta"></span>
 </header>
 <table>
-  <thead><tr><th>Fit</th><th>Role</th><th class="hide-sm">Location</th><th class="hide-sm">Seen</th></tr></thead>
+  <thead><tr><th class="fit">Fit</th><th>Role</th><th class="hide-sm">Location</th><th class="hide-sm">Seen</th></tr></thead>
   <tbody id="rows"></tbody>
 </table>
 <script>
 let data = [];
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+// Only http(s) becomes a link: a "javascript:" address from a feed would run on click.
+const link = p => /^https?:\/\//i.test(p.url) ? `<a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.title)}</a>` : esc(p.title);
+const MAX_ROWS = 500;
 function render() {
   const words = $("q").value.toLowerCase().split(/\s+/).filter(Boolean), src = $("src").value;
   const rows = data.filter(p => (!src || p.source === src) &&
     words.every(w => `${p.title} ${p.company} ${p.location}`.toLowerCase().includes(w)));
-  $("rows").innerHTML = rows.slice(0, 500).map(p => `<tr>
-    <td class="score">${p.fit_score == null ? "–" : Math.round(p.fit_score)}</td>
-    <td><a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.title)}</a>
+  $("rows").innerHTML = rows.slice(0, MAX_ROWS).map(p => `<tr>
+    <td class="score fit">${p.fit_score == null ? "–" : Math.round(p.fit_score)}</td>
+    <td>${link(p)}
         <div class="sub">${esc(p.company)}${p.application_status ? " · " + esc(p.application_status) : ""}</div></td>
     <td class="hide-sm">${esc(p.location)}</td>
     <td class="hide-sm sub">${esc(p.first_seen_at.slice(0, 10))}</td></tr>`).join("");
-  $("meta").textContent = `${rows.length} shown`;
+  $("meta").textContent = rows.length > MAX_ROWS ? `first ${MAX_ROWS} of ${rows.length}` : `${rows.length} shown`;
 }
 fetch("data.json", {cache: "no-store"}).then(r => r.json()).then(d => {
   data = d.postings;
+  document.body.classList.toggle("no-fit", !data.some(p => "fit_score" in p));    // left out of public snapshots
   [...new Set(data.map(p => p.source))].sort().forEach(s => $("src").add(new Option(s, s)));
   $("meta").textContent = `snapshot ${new Date(d.generated_at).toLocaleString()}`;
   render();

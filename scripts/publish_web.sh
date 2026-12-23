@@ -4,5 +4,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 set -a; source .env; set +a
-python -m jobpipeline.export --out web/data.json
-npx --yes vercel@latest deploy --prod --yes --token "$VERCEL_TOKEN" web/
+# Fit scores and application statuses are left out: the site is public by default. Once Deployment
+# Protection covers the production URL, set PUBLISH_PRIVATE=1 in .env to include them.
+python -m jobpipeline.export --out web/data.json ${PUBLISH_PRIVATE:+--private}
+# The CLI reads VERCEL_TOKEN from the environment; an argument would show up in `ps`.
+: "${VERCEL_TOKEN:?set VERCEL_TOKEN in .env}"
+npx --yes vercel@69.10.0 deploy --prod --yes web/
