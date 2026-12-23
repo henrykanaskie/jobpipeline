@@ -52,8 +52,8 @@ Response `200`:
 ```
 
 - `done` requires `resume_path`. A `done` without one is recorded as a failure.
-- Screening polls every loop. A job still `queued`/`running` 24 hours after the request is marked `tailor_failed` with an alert. So is one whose `POST /tailor` still answers with a 5xx, or times out, 24 hours after it was scored.
-- Answer within 15 seconds.
+- Screening polls every loop. A job still `queued`/`running` 24 hours after the request is marked `tailor_failed` with an alert. So is one whose `POST /tailor` has answered with a 5xx, or timed out, for 24 hours. While the service refuses connections or answers 429 or 503, matches are kept.
+- Answer `GET /tailor/{job_id}` within 15 seconds.
 
 ## Status codes, and how Screening reacts
 

@@ -23,6 +23,7 @@ ALTER TABLE postings ADD COLUMN IF NOT EXISTS score_retry_at timestamptz; -- bac
 ALTER TABLE postings ADD COLUMN IF NOT EXISTS fulltext_attempts integer NOT NULL DEFAULT 0;
 ALTER TABLE postings ADD COLUMN IF NOT EXISTS fulltext_retry_at timestamptz; -- wait after a failed fetch
 ALTER TABLE postings ADD COLUMN IF NOT EXISTS tailor_requested_at timestamptz;
+ALTER TABLE postings ADD COLUMN IF NOT EXISTS tailor_failing_since timestamptz; -- first 5xx to this job's /tailor
 ALTER TABLE postings ADD COLUMN IF NOT EXISTS resume_path text;          -- tailored resume
 ALTER TABLE postings ADD COLUMN IF NOT EXISTS tailor_summary text;       -- what changed and why
 ALTER TABLE postings ADD COLUMN IF NOT EXISTS tailor_error text;

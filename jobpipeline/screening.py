@@ -185,8 +185,14 @@ def poll_tailoring(conn) -> int:
                           "ORDER BY random() LIMIT %s", (BATCH,)).fetchall():
         if e := send_tailor_request(conn, p):
             if not isinstance(e, resume_client.JobError):
-                break                        # the whole service is down, busy or misconfigured
+                # The whole service is down, busy or misconfigured: no job is to blame.
+                conn.execute("UPDATE postings SET tailor_failing_since = NULL WHERE status = 'tailoring'")
+                conn.commit()
+                break
             failing.append(p["id"])
+            conn.execute("UPDATE postings SET tailor_failing_since = COALESCE(tailor_failing_since, now()) "
+                         "WHERE id = %s", (p["id"],))
+            conn.commit()
             if len(failing) >= MAX_JOB_ERRORS:
                 break
     rows = conn.execute("SELECT * FROM postings WHERE status = 'tailoring' AND tailor_requested_at IS NOT NULL "
@@ -218,13 +224,12 @@ def poll_tailoring(conn) -> int:
         conn.commit()
         finished += 1
     # Never fail silently: anything stuck for a day is surfaced. A request that was never accepted
-    # counts from the score, but only if this job's own request just failed: when the whole service
-    # is off, the outage alert covers it and the matches are kept.
+    # counts from its first 5xx or timeout. While the service is off or busy the matches are kept.
     stuck = conn.execute(
         """UPDATE postings SET status = 'tailor_failed', tailor_error = 'timed out waiting for resume service'
            WHERE status = 'tailoring'
              AND (tailor_requested_at < now() - make_interval(hours => %(h)s)
-                  OR (id = ANY(%(failing)s) AND scored_at < now() - make_interval(hours => %(h)s)))
+                  OR (id = ANY(%(failing)s) AND tailor_failing_since < now() - make_interval(hours => %(h)s)))
            RETURNING company_display, title""", {"h": TAILOR_TIMEOUT_HOURS, "failing": failing}).fetchall()
     conn.commit()
     for p in stuck:
@@ -274,7 +279,8 @@ def screen_once(conn) -> dict:
             notify.alert(f"Resume service answered {rc.config_errors[endpoint]} to {endpoint}: check "
                          "RESUME_SERVICE_URL and RESUME_SERVICE_TOKEN. Affected postings are kept and retried.")
             rc.config_alerted.add(endpoint)
-        down = {e for e, since in rc.down_since.items() if time.time() - since > OUTAGE_ALERT_SECONDS}
+        # Up to the last failure, not to now: one failure followed by nothing to send is no outage.
+        down = {e for e, since in rc.down_since.items() if rc.last_failure[e] - since > OUTAGE_ALERT_SECONDS}
         if new := down - rc.outage_alerted:
             notify.alert(f"Resume service failing or rate-limited for 30+ min on {', '.join(sorted(new))}; "
                          "that work is paused and will be retried.")

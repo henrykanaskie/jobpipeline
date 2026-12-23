@@ -14,7 +14,8 @@ STATUS_TIMEOUT = 15       # seconds; GET /tailor only looks something up
 
 # Outage tracking per endpoint, so Screening can alert once when one has been down too long.
 # Per endpoint because /tailor can be answering while /score waits out a usage limit.
-down_since: dict[str, float] = {}
+down_since: dict[str, float] = {}         # first failure since it last answered
+last_failure: dict[str, float] = {}
 outage_alerted: set[str] = set()
 # Endpoints currently answering "wrong token or URL" -> the error. Screening alerts once per entry.
 config_errors: dict[str, str] = {}
@@ -41,6 +42,11 @@ def configured() -> bool:
     return bool(os.environ.get("RESUME_SERVICE_URL"))
 
 
+def _failed(endpoint: str) -> None:
+    last_failure[endpoint] = time.time()
+    down_since.setdefault(endpoint, last_failure[endpoint])
+
+
 def _call(method: str, path: str, body: dict | None = None) -> requests.Response:
     base = os.environ["RESUME_SERVICE_URL"].rstrip("/")
     headers = {}
@@ -51,10 +57,10 @@ def _call(method: str, path: str, body: dict | None = None) -> requests.Response
         r = requests.request(method, base + path, json=body, headers=headers,
                              timeout=STATUS_TIMEOUT if method == "GET" else 120)
     except requests.RequestException as e:
-        down_since.setdefault(endpoint, time.time())
+        _failed(endpoint)
         raise (JobError if isinstance(e, requests.ReadTimeout) else Unavailable)(str(e)) from e
     if r.status_code == 429 or r.status_code >= 500:
-        down_since.setdefault(endpoint, time.time())
+        _failed(endpoint)
         raise (Unavailable if r.status_code in (429, 503) else JobError)(f"HTTP {r.status_code}: {r.text[:200]}")
     down_since.pop(endpoint, None)
     outage_alerted.discard(endpoint)

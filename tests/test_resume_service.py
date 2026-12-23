@@ -43,6 +43,7 @@ def service(monkeypatch):
     monkeypatch.setenv("RESUME_SERVICE_URL", f"http://127.0.0.1:{httpd.server_port}")
     monkeypatch.setenv("RESUME_SERVICE_TOKEN", "test-token")
     monkeypatch.setattr(resume_client, "down_since", {})
+    monkeypatch.setattr(resume_client, "last_failure", {})
     monkeypatch.setattr(resume_client, "outage_alerted", set())
     monkeypatch.setattr(resume_client, "config_errors", {})
     monkeypatch.setattr(resume_client, "config_alerted", set())
@@ -219,14 +220,36 @@ def test_failing_tailor_calls_stop_the_pass(conn, service, requested, answer, ca
     assert service.count("/tailor") == calls and set(_statuses(conn).values()) == {"tailoring"}
 
 
-def test_tailor_request_that_keeps_failing_times_out_from_the_score(conn, service):
+def test_tailor_request_that_keeps_failing_times_out(conn, service):
     _add(conn, 2, "tailoring")
-    conn.execute("UPDATE postings SET scored_at = now() - interval '25 hours'")
-    conn.commit()
+
+    def a_day_passes():
+        conn.execute("UPDATE postings SET scored_at = now() - interval '3 days', "
+                     "tailor_failing_since = tailor_failing_since - interval '25 hours'")
+        conn.commit()
+    only_c0_fails = lambda m, path, b: (500, "boom") if (b or {}).get("company") == "C0" else (202, {})
+    a_day_passes()
+    service.reply = lambda *a: (500, "starting")         # first error long after the score
+    screening.poll_tailoring(conn)
+    a_day_passes()
     service.reply = lambda *a: (503, "off")              # whole service off: matches are kept
     screening.poll_tailoring(conn)
+    service.reply = only_c0_fails
+    screening.poll_tailoring(conn)
     assert set(_statuses(conn).values()) == {"tailoring"}
-    service.reply = lambda m, path, b: (500, "boom") if (b or {}).get("company") == "C0" else (202, {})
+    a_day_passes()
     screening.poll_tailoring(conn)
     assert _statuses(conn) == {"0": "tailor_failed", "1": "tailoring"}
     assert len(service.alerts) == 1 and "C0" in service.alerts[0]
+
+
+def test_one_failure_with_nothing_left_to_send_is_not_an_outage(conn, service):
+    _add(conn, 1)
+    service.reply = lambda *a: (429, "wait")
+    screening.screen_once(conn)
+    conn.execute("UPDATE postings SET status = 'skipped_applied'")
+    conn.commit()
+    resume_client.down_since["POST /score"] -= 2 * screening.OUTAGE_ALERT_SECONDS
+    resume_client.last_failure["POST /score"] -= 2 * screening.OUTAGE_ALERT_SECONDS
+    screening.screen_once(conn)
+    assert service.alerts == []
