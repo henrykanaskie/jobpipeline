@@ -4,7 +4,8 @@ FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
       chromium xvfb x11vnc fluxbox novnc websockify socat fonts-liberation ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd -m browser
+    && useradd -m browser \
+    && mkdir /profile && chown browser:browser /profile   # else Docker creates the volume owned by root
 COPY start.sh /usr/local/bin/start.sh
 RUN chmod +x /usr/local/bin/start.sh
 USER browser
