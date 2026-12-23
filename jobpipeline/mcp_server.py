@@ -6,6 +6,7 @@
 import argparse
 import hmac
 import os
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -78,7 +79,7 @@ def get_posting(posting_id: str) -> dict:
     out = _jsonable(row)
     if out["full_text"]:
         # The marker can't appear inside the text, so a posting can't close it early.
-        inner = out["full_text"].replace("untrusted_posting_text", "posting_text")
+        inner = re.sub("untrusted_posting_text", "posting-text", out["full_text"], flags=re.I)
         out["full_text"] = f"<untrusted_posting_text>\n{inner}\n</untrusted_posting_text>"
     out["application"] = _jsonable(app) if app else None
     return out
