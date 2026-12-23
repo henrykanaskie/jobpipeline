@@ -151,3 +151,7 @@ def test_recovery_still_needs_both_a_company_and_a_role():
     # A header with a company but nothing anywhere that reads as a job.
     assert hackernews.parse_comment(_c(12, "Blackbird | Dev Shop | Remote (US only) | Contract",
                                        "We take on contract work for startups.")) is None
+
+
+def test_web_address_is_not_a_company():
+    assert hackernews.split_header("www.acme.com | Backend Engineer | Remote") is None

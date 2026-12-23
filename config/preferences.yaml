@@ -1,10 +1,12 @@
 # Keyword pre-filter: cheap, deterministic gate before any LLM call.
-# Matching is case-insensitive, on whole words/phrases.
+# Matching is case-insensitive, on whole words/phrases; a hyphen counts as a space.
 title_include:      # at least one must appear in the title
   - software engineer
   - software developer
   - backend
+  - back end
   - full stack
+  - fullstack
   - machine learning
   - data engineer
   - new grad
@@ -16,6 +18,8 @@ title_exclude:      # any match rejects the posting
   - manager
   - director
   - intern
+  - interns
+  - internship
   - sr
 location_include:   # empty list = any location; otherwise at least one must appear
   - remote

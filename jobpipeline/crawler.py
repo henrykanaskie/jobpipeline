@@ -22,7 +22,8 @@ def fetch_payload(sess, source_mod, board: dict):
 
 
 def crawl_board(conn, session, source_mod, board: dict) -> list[dict]:
-    name, token = source_mod.NAME, board["token"]
+    name = source_mod.NAME
+    token = str((board.get("token") if isinstance(board, dict) else board) or "(no token)")
     fetched, inserted, error = 0, [], None
     try:
         postings = source_mod.parse(fetch_payload(session, source_mod, board), board)

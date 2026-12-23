@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 import pytest
 
 from jobpipeline.sources import carpet
+from jobpipeline.sources._common import TooManyBadRecords
 
 NOW = datetime(2026, 11, 12, 23, 30, tzinfo=timezone.utc)
 
@@ -53,3 +54,28 @@ def test_mixed_timestamp_formats():
              "posted_at": "2019-01-01T00:00:00"}]                    # too old
     rows = carpet.parse(_feed(jobs=jobs), {"token": "carpet", "max_age_days": 60}, now=NOW)
     assert [r["company"] for r in rows] == ["a", "b"]
+
+
+def _jobs(n, **bad):
+    jobs = [{"company": f"C{i}", "title": "SWE", "source": "x", "absolute_url": f"https://a/{i}"} for i in range(n)]
+    for i, u in bad.items():
+        jobs[int(i[1:])]["absolute_url"] = u
+    return jobs
+
+
+def test_one_bad_record_does_not_block_the_feed():
+    rows = carpet.parse(_feed(jobs=_jobs(10, i3="https://[bad/1", i4="javascript:alert(1)")), {"token": "c"}, now=NOW)
+    assert len(rows) == 8
+
+
+def test_many_bad_records_raise():
+    with pytest.raises(TooManyBadRecords, match="3 of 10"):
+        carpet.parse(_feed(jobs=_jobs(10, i1="x", i2="x", i3="x")), {"token": "c"}, now=NOW)
+    with pytest.raises(TooManyBadRecords):
+        carpet.parse(_feed(jobs=["not a dict"]), {"token": "c"}, now=NOW)
+
+
+def test_text_postgres_refuses_is_cleaned():
+    [row] = carpet.parse(_feed(jobs=[{"company": "A\x00", "title": "S\ud800WE", "source": "x", "location": "N\x00Y",
+                                      "absolute_url": "https://a/1"}]), {"token": "c"}, now=NOW)
+    assert (row["company_display"], row["title"], row["location"]) == ("A", "S?WE", "NY")

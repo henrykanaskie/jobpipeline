@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 
 from .. import http
 from ..normalize import html_to_text
-from ._common import posting
+from ._common import parse_each, posting
 
 NAME = "hackernews"
 SEARCH = "https://hn.algolia.com/api/v1/search_by_date?tags=story,author_whoishiring&hitsPerPage=20"
@@ -125,7 +125,7 @@ def split_header(text: str) -> tuple[str, str, str | None] | None:
     if len(parts) < 2:
         return None
     company = _PAREN.sub(" ", parts[0]).strip(" -:,*")
-    if not company or len(company) > 60 or len(company.split()) > 6 or re.search(r"https?://|www\\.", company):
+    if not company or len(company) > 60 or len(company.split()) > 6 or re.search(r"https?://|www\.", company):
         return None
     kinds = [(p, _kind(p)) for p in parts[1:]]
     role = next((p for p, k in kinds if k == "role"), None)
@@ -295,9 +295,8 @@ def parse_comment(c: dict, loose: bool = True) -> dict | None:
 
 def parse(payload: dict, board: dict) -> list[dict]:
     loose = not board.get("strict", False)
-    out = []
-    for c in payload.get("children", []):
+
+    def parse_one(c: dict) -> dict | None:
         p = parse_comment(c, loose=loose)
-        if p is not None:
-            out.append(posting(NAME, p["company"], p["title"], p["location"], p["url"], p["text"]))
-    return out
+        return p and posting(NAME, p["company"], p["title"], p["location"], p["url"], p["text"])
+    return parse_each(NAME, payload.get("children", []), parse_one)

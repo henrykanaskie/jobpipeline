@@ -1,5 +1,5 @@
 """Lever postings API (public, no key). board = {"token": "palantir", "company": "Palantir"}"""
-from ._common import posting
+from ._common import parse_each, posting
 
 NAME = "lever"
 
@@ -9,14 +9,14 @@ def url(board: dict) -> str:
 
 
 def parse(payload: list, board: dict) -> list[dict]:
-    out = []
-    for j in payload:
+    company = board["company"]
+
+    def parse_one(j: dict) -> dict:
         cats = j.get("categories") or {}
         text = "\n\n".join(filter(None, [
             j.get("descriptionPlain"),
             *(f"{l.get('text', '')}\n{l.get('content', '')}" for l in j.get("lists", [])),
             j.get("additionalPlain"),
         ]))
-        out.append(posting(NAME, board["company"], j["text"], cats.get("location"),
-                           j["hostedUrl"], text))
-    return out
+        return posting(NAME, company, j["text"], cats.get("location"), j["hostedUrl"], text)
+    return parse_each(NAME, payload, parse_one)

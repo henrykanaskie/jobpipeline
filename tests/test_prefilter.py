@@ -1,3 +1,4 @@
+from jobpipeline import config
 from jobpipeline.prefilter import passes
 
 PREFS = {"title_include": ["software engineer", "backend"],
@@ -20,3 +21,16 @@ def test_whole_words_only():
 
 def test_empty_location_list_means_anywhere():
     assert passes("Backend Engineer", None, {**PREFS, "location_include": []})
+
+
+def test_hyphens_and_symbols():
+    prefs = {"title_include": ["full stack", "c++", "front-end"], "title_exclude": []}
+    for title in ["Full-Stack Engineer", "Full Stack Engineer", "C++ Developer", "Engineer (C++)", "Front End Dev"]:
+        assert passes(title, None, prefs), title
+    assert not passes("C Developer", None, prefs)
+
+
+def test_shipped_preferences_reject_internships():
+    prefs = {**config.load("preferences.yaml"), "location_include": []}
+    assert passes("Full-Stack Engineer", None, prefs) and passes("Fullstack Developer", None, prefs)
+    assert not passes("Software Engineer Internship", None, prefs)
