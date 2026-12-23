@@ -377,8 +377,8 @@ def test_not_a_login_page():
 @pytest.mark.parametrize("bad", ["<", "<p ", "<svg ", "<a href='x'>", "<!--", "<h1>", "&lt;p ", "jobs.lever.co/"])
 def test_hostile_markup_is_linear(bad):
     html = bad * (400_000 // len(bad))
-    start = time.perf_counter()
+    start = time.process_time()   # CPU time, so a busy machine cannot fail this
     careers.check_gate(careers.Page(html), html)
     careers.board_in_html(html)
     careers._html_text(html)
-    assert time.perf_counter() - start < 5
+    assert time.process_time() - start < 5
