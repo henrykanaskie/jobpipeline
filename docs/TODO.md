@@ -11,6 +11,7 @@ Ordered roughly by when it blocks you. ⚠ marks things only you can decide or d
 - [ ] "No invented claims" check: every resume claim traces to `profile.md` or the base resume
 - [ ] ⚠ Unattended use: check your Claude plan's terms; use an API key for the 24/7 parts
 - [ ] Where tailored resumes are written (`resume_path`) and how they reach the repo
+- [ ] Treat posting text as untrusted input in every prompt (see the contract)
 - [ ] Set `RESUME_SERVICE_URL` (and token) in `.env`
 
 ## 1b. carpet-crawler dependency
@@ -44,6 +45,7 @@ Ordered roughly by when it blocks you. ⚠ marks things only you can decide or d
 - [ ] `docker compose run --rm crawler python -m jobpipeline.crawler --once`: every source shows `fetched > 0` (carpet-crawler, Greenhouse, Lever, Ashby and HN were verified live; Workday live against Salesforce on wd12, while NVIDIA on wd5 was in a Workday maintenance window and correctly raised an error)
 - [ ] `docker compose build browser` and open noVNC from your phone; check Codex can connect over CDP (use the host's Tailscale IP, not its name)
 - [ ] Run a week of crawls: no duplicates, no crashes (phase 2 "done when")
+- [ ] `docker compose logs backup` says `backup done`
 - [ ] Restore a backup once into a scratch database, so you know the backups work
 
 ## 5. Decisions still open (from the build plan)
@@ -62,7 +64,7 @@ Ordered roughly by when it blocks you. ⚠ marks things only you can decide or d
 
 ## Known limitations (acceptable for now)
 
-- Cross-source dedupe matches on company + exact normalized title; a retitled duplicate gets through
+- Cross-source dedupe matches on company + exact normalized title, and on location; a retitled duplicate gets through
 - Descriptions for JavaScript-only pages (e.g. Workable, Oracle, BambooHR links from Simplify) can't be fetched; those postings are scored on title and company only
 - Description fetch skips pages behind a login or a bot challenge and doesn't retry them. It waits 5 s between requests to the same host, so a batch of 20 postings on one host takes about 100 s
 - Hacker News parsing reads the `Company | Role | Location` first line and skips comments where no part reads as a role (about a third of a typical thread, e.g. `Acme | ONSITE | SF` with roles only in the body). The posting URL is the HN comment; the outbound link is parsed but not stored

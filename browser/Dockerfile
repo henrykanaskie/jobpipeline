@@ -1,6 +1,6 @@
 # Live browser: Chromium on a virtual display, viewable/controllable from your phone via noVNC,
 # drivable by Codex over the Chrome DevTools Protocol (CDP).
-FROM debian:bookworm-slim
+FROM debian:bookworm-20261218-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
       chromium xvfb x11vnc fluxbox novnc websockify socat fonts-liberation ca-certificates \
     && rm -rf /var/lib/apt/lists/* \

@@ -8,16 +8,16 @@
 x-app: &app
   build: .
   restart: unless-stopped
-  env_file:
-    - path: .env
-      required: false
-  environment:
-    DATABASE_URL: postgresql://jobs:${POSTGRES_PASSWORD}@postgres:5432/jobs
   depends_on: {postgres: {condition: service_healthy}}
+# Each service gets only the settings it uses, not all of .env. A new setting has to be added here.
+x-app-env: &app-env
+  DATABASE_URL: postgresql://jobs:${POSTGRES_PASSWORD}@postgres:5432/jobs
+  DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL:-}
+  DISCORD_ALERT_WEBHOOK_URL: ${DISCORD_ALERT_WEBHOOK_URL:-}
 
 services:
   postgres:
-    image: postgres:16
+    image: postgres:16.16-trixie
     restart: unless-stopped
     environment:
       POSTGRES_USER: jobs
@@ -34,18 +34,38 @@ services:
   crawler:
     <<: *app
     command: python -m jobpipeline.crawler
+    environment:
+      <<: *app-env
+      CRAWL_INTERVAL: ${CRAWL_INTERVAL:-900}
+      HEARTBEAT_URL_CRAWLER: ${HEARTBEAT_URL_CRAWLER:-}
     volumes: ["./config:/app/config:ro"]
 
   screening:
     <<: *app
     command: python -m jobpipeline.screening
-    volumes: ["./config:/app/config:ro"]
+    environment:
+      <<: *app-env
+      SCREEN_INTERVAL: ${SCREEN_INTERVAL:-60}
+      RESUME_SERVICE_URL: ${RESUME_SERVICE_URL:-}
+      RESUME_SERVICE_TOKEN: ${RESUME_SERVICE_TOKEN:-}
+      MATCH_THRESHOLD: ${MATCH_THRESHOLD:-75}
+      SCORE_DAILY_LIMIT: ${SCORE_DAILY_LIMIT:-300}
+      APPLIED_WINDOW_DAYS: ${APPLIED_WINDOW_DAYS:-180}
+      HEARTBEAT_URL_SCREENING: ${HEARTBEAT_URL_SCREENING:-}
+      BACKUP_DIR: /app/backups      # alerts when the newest backup is too old
+    volumes: ["./config:/app/config:ro", "./backups:/app/backups:ro"]
     # lets RESUME_SERVICE_URL=http://host.docker.internal:<port> reach a service running on the host
     extra_hosts: ["host.docker.internal:host-gateway"]
 
   mcp:
     <<: *app
     command: python -m jobpipeline.mcp_server --http --host 0.0.0.0 --port 8765
+    environment:
+      <<: *app-env
+      LIVE_BROWSER_URL: ${LIVE_BROWSER_URL:-}
+      APPLIED_WINDOW_DAYS: ${APPLIED_WINDOW_DAYS:-180}
+      MCP_TOKEN: ${MCP_TOKEN:?set MCP_TOKEN in .env}
+      MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-}
     volumes: ["./data:/app/data:ro"]
     ports: ["127.0.0.1:8765:8765"]
 
@@ -59,14 +79,13 @@ services:
     ports: ["127.0.0.1:6080:6080", "127.0.0.1:9222:9222"]
 
   backup:
-    image: postgres:16
+    image: postgres:16.16-trixie
     restart: unless-stopped
     environment:
       PGPASSWORD: ${POSTGRES_PASSWORD}
-    volumes: ["./backups:/backups"]
+    volumes: ["./backups:/backups", "./scripts/backup.sh:/backup.sh:ro"]
     depends_on: {postgres: {condition: service_healthy}}
-    # nightly dump, keep 14 days
-    entrypoint: ["sh", "-c", "while true; do pg_dump -h postgres -U jobs jobs | gzip > /backups/jobs-$$(date +%F).sql.gz && find /backups -name '*.sql.gz' -mtime +14 -delete; sleep 86400; done"]
+    entrypoint: ["sh", "/backup.sh"]   # nightly dump, keep 14 days
 
 volumes:
   pgdata:

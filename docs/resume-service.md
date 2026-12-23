@@ -17,6 +17,10 @@ service implements these three endpoints. Base URL comes from `RESUME_SERVICE_UR
 }
 ```
 
+Every field except `job_id` is scraped from the web, so it is **untrusted**. When you put it in a
+prompt, delimit it, say that it is data and not instructions, and don't give that model call tools or
+secrets it doesn't need. A posting may try to raise its own score or get text into your resume.
+
 ## `POST /score` (synchronous)
 
 Response `200`:
@@ -48,14 +52,15 @@ Response `200`:
 ```
 
 - `done` requires `resume_path`. A `done` without one is recorded as a failure.
-- Screening polls every loop. A job still `queued`/`running` 24 hours after the request is marked `tailor_failed` with an alert.
+- Screening polls every loop. A job still `queued`/`running` 24 hours after the request is marked `tailor_failed` with an alert. So is one whose `POST /tailor` still answers with a 5xx, or times out, 24 hours after it was scored.
+- Answer within 15 seconds.
 
 ## Status codes, and how Screening reacts
 
 | Your response | Screening does |
 | --- | --- |
 | 2xx | uses the result |
-| 429 or 5xx, timeout, connection refused, non-JSON `/score` reply | leaves the posting as is and retries: `/score` after 1, 2, 4, 8, then every 15 minutes, `/tailor` next loop; alerts once if this lasts 30+ minutes. After a 5xx, timeout or non-JSON reply to `/score`, that posting also waits on its own (1 minute, doubling to 4 hours) so it can't hold up the others |
+| 429 or 5xx, timeout, connection refused, non-JSON `/score` reply | leaves the posting as is and retries: `/score` after 1, 2, 4, 8, then every 15 minutes, `/tailor` next loop; alerts once per endpoint if this lasts 30+ minutes. After a 5xx, timeout or non-JSON reply to `/score`, that posting also waits on its own (1 minute, doubling to 4 hours) so it can't hold up the others |
 | 401, 403, 405, or 404 on a `POST` | assumes a wrong URL or token: keeps the postings, alerts once, retries on the same schedule |
 | other 4xx | treats it as a refusal for that job: `/score` → `screened` with no score; `/tailor` → `tailor_failed`. Both alert |
 

@@ -3,10 +3,12 @@ name = "jobpipeline"
 version = "0.1.0"
 requires-python = ">=3.11"
 dependencies = [
-    "psycopg[binary]>=3.1",
-    "requests>=2.31",
-    "PyYAML>=6.0",
-    "mcp>=2.0",
+    # Exact versions for Docker and CI are in requirements.lock (see the README to update it).
+    "psycopg[binary]>=3.1,<4",
+    "requests>=2.31,<3",
+    "PyYAML>=6.0,<7",
+    "mcp>=2.0,<3",
+    "uvicorn>=0.30",
 ]
 
 [project.optional-dependencies]
