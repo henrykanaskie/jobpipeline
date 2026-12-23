@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 
 from .. import http
 from ..normalize import html_to_text
-from ._common import posting
+from ._common import each, posting
 
 NAME = "hackernews"
 SEARCH = "https://hn.algolia.com/api/v1/search_by_date?tags=story,author_whoishiring&hitsPerPage=20"
@@ -295,9 +295,8 @@ def parse_comment(c: dict, loose: bool = True) -> dict | None:
 
 def parse(payload: dict, board: dict) -> list[dict]:
     loose = not board.get("strict", False)
-    out = []
-    for c in payload.get("children", []):
+
+    def build(c):
         p = parse_comment(c, loose=loose)
-        if p is not None:
-            out.append(posting(NAME, p["company"], p["title"], p["location"], p["url"], p["text"]))
-    return out
+        return p and posting(NAME, p["company"], p["title"], p["location"], p["url"], p["text"])
+    return each(NAME, payload.get("children", []), build)
