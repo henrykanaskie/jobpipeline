@@ -8,19 +8,27 @@ Workday). Runs only on postings that already passed the pre-filter, so the volum
   not retried. A CAPTCHA widget on an apply form doesn't count; only a page that gates the
   description does.
 - Nothing is stored unless at least MIN_TEXT_CHARS of text came out.
-- Short timeout, at most one retry, and at least PER_HOST_INTERVAL seconds between requests
+- Links into our own network are refused; so is anything past MAX_HTML_BYTES.
+- After an error the page is tried again in 15 minutes, then 2 hours. Not reaching the site at all
+  doesn't count as an attempt on the posting's first day.
+- Short timeout, at most one immediate retry, and at least PER_HOST_INTERVAL seconds between requests
   to the same host.
 """
+import ipaddress
 import json
 import logging
 import re
+import socket
 import time
+from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
+import psycopg
 import requests
+from requests.adapters import HTTPAdapter
 
 from . import http
-from .normalize import html_to_text
+from .normalize import collapse_space, html_to_text
 from .sources import workday
 
 log = logging.getLogger(__name__)
@@ -29,21 +37,23 @@ MIN_TEXT_CHARS = 200          # less than this usually means a JavaScript-only p
 TIMEOUT = 15                  # seconds per request
 PER_HOST_INTERVAL = 5.0       # seconds between requests to one host
 MIN_INTERVAL = 1.0            # seconds between any two requests
-MAX_HTML_CHARS = 3_000_000
+MAX_HTML_BYTES = 3_000_000
+READ_DEADLINE = 60.0          # seconds for a whole page body; TIMEOUT only limits each read
+RETRY_DELAYS_MINUTES = (15, 120)   # wait after the first and second failed attempt
+UNREACHABLE_GRACE_HOURS = 24  # connection errors don't use up attempts while a posting is newer than this
 
-_LOGIN_PATH = re.compile(r"/(login|log-in|signin|sign-in|sign_in|auth|sso|oauth2?|session/new|account/login)\b", re.I)
-_LOGIN_HOSTS = ("accounts.google.com", "login.microsoftonline.com", "auth0.com", "okta.com")
+_LOGIN_PATH = re.compile(r"/(login|log-in|signin|sign-in|sign_in|auth|sso|oauth2?)(\.\w+)?(?=/|$)|/session/new(?=/|$)", re.I)
+_LOGIN_HOSTS = {"accounts.google.com", "login.microsoftonline.com"}
+_LOGIN_TENANTS = (".auth0.com", ".okta.com")        # <tenant>.okta.com signs people in...
+_NOT_TENANTS = {"www", "careers", "jobs"}           # ...but www.okta.com is a company site
 # Markers of an interstitial challenge page. Not "/cdn-cgi/challenge-platform" or Turnstile /
 # hCaptcha scripts: Cloudflare injects the first into ordinary pages and apply forms embed the rest.
 _CHALLENGE = re.compile(
     r"_cf_chl_opt|cf-chl-widget|geo\.captcha-delivery\.com|id=[\"']px-captcha|"
     r"verify (that )?you are (a )?human|are you a robot|unusual traffic from your computer|"
     r"request unsuccessful\. incapsula", re.I)
-_CHALLENGE_TITLE = re.compile(r"just a moment|attention required|captcha|security check|"
-                              r"access denied|sign ?in|log ?in", re.I)
-_PASSWORD = re.compile(r"<input\b[^>]*type=[\"']?password", re.I)
-_LD_JSON = re.compile(r"<script\b[^>]*type=[\"']application/ld\+json[\"'][^>]*>(.*?)</script>", re.S | re.I)
-_TITLE = re.compile(r"<title\b[^>]*>(.*?)</title>", re.S | re.I)
+_CHALLENGE_TITLE = re.compile(r"\b(just a moment|attention required|captcha|security check|"
+                              r"access denied|(sign|log)[ -]?in)\b", re.I)
 
 
 class Blocked(Exception):
@@ -85,56 +95,160 @@ def page_url(url: str) -> str:
     return url
 
 
-def _jsonld_description(html: str) -> str | None:
-    def walk(node):
-        if isinstance(node, list):
-            for n in node:
-                yield from walk(n)
-        elif isinstance(node, dict):
-            types = node.get("@type")
-            types = types if isinstance(types, list) else [types]
-            if "JobPosting" in types:
-                yield node
-            yield from walk(node.get("@graph"))
-    for block in _LD_JSON.findall(html):
-        try:
-            data = json.loads(block.strip())
-        except ValueError:
-            continue
-        for jp in walk(data):
-            if isinstance(jp.get("description"), str) and jp["description"].strip():
-                return jp["description"]
-    return None
+class _Page(HTMLParser):
+    """One linear pass over a page: title, JSON-LD blocks, password fields and the visible text.
+    A parser rather than regexes, which take quadratic time on a page full of unclosed tags."""
+    BREAKS = {"br", "p", "li", "div", "h1", "h2", "h3", "h4", "h5", "h6"}
+    HIDDEN = {"noscript", "svg", "template"}
+    CHROME = {"nav", "header", "footer", "form"}
+    TRACKED = HIDDEN | CHROME | {"main", "article", "title"}
+
+    def __init__(self, html: str):
+        super().__init__(convert_charrefs=True)
+        self.depth = dict.fromkeys(self.TRACKED, 0)
+        self.chunks: list[tuple[str, frozenset[str]]] = []     # text and the tracked tags around it
+        self.inside: frozenset[str] = frozenset()
+        self.ld_json: list[str] = []
+        self.raw: str | None = None             # "ld", "skip" while in <script>/<style>
+        self.has_password = False
+        self.feed(html)
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style"):
+            is_ld = tag == "script" and (dict(attrs).get("type") or "").strip().lower() == "application/ld+json"
+            self.raw = "ld" if is_ld else "skip"
+            if is_ld:
+                self.ld_json.append("")
+        elif tag == "input" and (dict(attrs).get("type") or "").strip().lower() == "password":
+            self.has_password = True
+        self._move(tag, 1)
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        self.handle_endtag(tag)
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style"):
+            self.raw = None
+        self._move(tag, -1)
+
+    def _move(self, tag, step):
+        if tag in self.BREAKS:
+            self.chunks.append(("\n", self.inside))
+        if tag in self.depth:
+            self.depth[tag] = max(0, self.depth[tag] + step)
+            self.inside = frozenset(t for t, n in self.depth.items() if n)
+
+    def handle_data(self, data):
+        if self.raw == "ld":
+            self.ld_json[-1] += data
+        elif self.raw is None:
+            self.chunks.append((data, self.inside))
+
+    def title(self) -> str:
+        return collapse_space("".join(t for t, inside in self.chunks if "title" in inside))
+
+    def text(self) -> str:
+        """The page's <main>, else its <article>s, else the body without navigation and forms."""
+        # A tag that is never closed would hide the rest of the page, so ignore those.
+        unclosed = {t for t, n in self.depth.items() if n}
+        hidden = (self.HIDDEN | {"title"}) - unclosed
+        for region, drop in (("main", hidden), ("article", hidden), (None, hidden | self.CHROME - unclosed)):
+            text = collapse_space("".join(t for t, inside in self.chunks
+                                          if (region is None or region in inside) and not inside & drop))
+            if text:
+                return text
+        return ""
+
+    def jsonld_description(self) -> str | None:
+        def walk(node):
+            if isinstance(node, list):
+                for n in node:
+                    yield from walk(n)
+            elif isinstance(node, dict):
+                types = node.get("@type")
+                types = types if isinstance(types, list) else [types]
+                if "JobPosting" in types:
+                    yield node
+                yield from walk(node.get("@graph"))
+        for block in self.ld_json:
+            try:
+                for jp in walk(json.loads(block.strip())):
+                    if isinstance(jp.get("description"), str) and jp["description"].strip():
+                        return jp["description"]
+            except (ValueError, RecursionError):
+                continue
+        return None
 
 
-def check_blocked(final_url: str, html: str, has_jsonld: bool) -> None:
+def _is_login_url(url: str) -> bool:
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    tenant = any(host.endswith(t) for t in _LOGIN_TENANTS) and host.split(".")[0] not in _NOT_TENANTS
+    return host in _LOGIN_HOSTS or tenant or bool(_LOGIN_PATH.search(parts.path))
+
+
+def check_blocked(final_url: str, html: str, page: _Page) -> None:
     """Raise Blocked if the response is a login wall or a bot challenge."""
-    parts = urlsplit(final_url)
-    if parts.netloc.lower().endswith(_LOGIN_HOSTS) or _LOGIN_PATH.search(parts.path):
+    if page.jsonld_description() is not None:
+        return       # the description is in the page; its address or a widget on it doesn't matter
+    if _is_login_url(final_url):
         raise Blocked(f"redirected to a login page: {final_url}")
-    if has_jsonld:
-        return       # the description is in the page; a widget elsewhere on it doesn't matter
-    title = html_to_text(m.group(1)) if (m := _TITLE.search(html)) else ""
-    if _CHALLENGE_TITLE.search(title):
+    if _CHALLENGE_TITLE.search(title := page.title()):
         raise Blocked(f"page title looks like a challenge or login: {title[:80]!r}")
     if _CHALLENGE.search(html):
         raise Blocked("bot challenge on page")
-    if _PASSWORD.search(html):
+    if page.has_password:
         raise Blocked("password field on page")
 
 
-def extract(html: str) -> str:
+def extract(html: str, page: _Page | None = None) -> str:
     """Description text from a job page (JSON-LD JobPosting, else main content)."""
-    if desc := _jsonld_description(html):
+    page = page or _Page(html)
+    if desc := page.jsonld_description():
         return html_to_text(desc)
-    html = re.sub(r"<(script|style|noscript|svg|template)\b.*?</\1>", " ", html, flags=re.S | re.I)
-    html = re.sub(r"<!--.*?-->", " ", html, flags=re.S)
-    for tag in ("main", "article"):
-        if m := re.search(rf"<{tag}\b[^>]*>(.*)</{tag}>", html, flags=re.S | re.I):
-            return html_to_text(m.group(1))
-    body = m.group(1) if (m := re.search(r"<body\b[^>]*>(.*)</body>", html, flags=re.S | re.I)) else html
-    body = re.sub(r"<(nav|header|footer|form)\b.*?</\1>", " ", body, flags=re.S | re.I)
-    return html_to_text(body)
+    return page.text()
+
+
+class PrivateAddress(requests.exceptions.InvalidURL):
+    """The link points into our own network, e.g. another container or the host."""
+
+
+class PublicOnlyAdapter(HTTPAdapter):
+    """Refuses requests to private addresses. Links come from feeds anyone can post to, and
+    redirects pass through here too."""
+    def send(self, request, *args, **kw):
+        parts = urlsplit(request.url)
+        try:
+            found = socket.getaddrinfo(parts.hostname, parts.port or 443, type=socket.SOCK_STREAM)
+        except (OSError, UnicodeError) as e:
+            raise requests.ConnectionError(f"can't resolve {parts.hostname}: {e}", request=request) from e
+        for *_, addr in found:
+            ip = ipaddress.ip_address(addr[0].split("%")[0])
+            if not (getattr(ip, "ipv4_mapped", None) or ip).is_global:
+                raise PrivateAddress(f"{parts.hostname} is a private address", request=request)
+        return super().send(request, *args, **kw)
+
+
+def page_session() -> requests.Session:
+    s = http.session()
+    s.mount("http://", PublicOnlyAdapter())
+    s.mount("https://", PublicOnlyAdapter())
+    return s
+
+
+def _read(r) -> str:
+    """Body as text, giving up on the rest after MAX_HTML_BYTES or READ_DEADLINE."""
+    body, stop = b"", time.monotonic() + READ_DEADLINE
+    for chunk in r.iter_content(65536):
+        body += chunk
+        if len(body) >= MAX_HTML_BYTES or time.monotonic() > stop:
+            break
+    try:
+        return body[:MAX_HTML_BYTES].decode(r.encoding or "utf-8", "replace")
+    except LookupError:       # made-up charset
+        return body[:MAX_HTML_BYTES].decode("utf-8", "replace")
 
 
 def fetch_text(sess, url: str, limiter: RateLimiter | None = None) -> str:
@@ -148,41 +262,65 @@ def fetch_text(sess, url: str, limiter: RateLimiter | None = None) -> str:
                              headers={"Accept": "application/json"}).get("jobPostingInfo") or {}
         return html_to_text(info.get("jobDescription"))
     try:
-        r = http.request(sess, "GET", url, attempts=2, timeout=TIMEOUT)
+        r = http.request(sess, "GET", url, attempts=2, timeout=TIMEOUT, stream=True)
     except requests.HTTPError as e:
         if e.response is not None and e.response.status_code in (401, 403, 407):
             raise Blocked(f"HTTP {e.response.status_code}") from None
         raise
-    ctype = r.headers.get("content-type", "")
-    if "html" not in ctype.lower():
-        return ""     # PDFs, JSON, images: not worth guessing at
-    html = r.text[:MAX_HTML_CHARS]
-    check_blocked(r.url or url, html, _jsonld_description(html) is not None)
-    return extract(html)
+    except PrivateAddress as e:
+        raise Blocked(str(e)) from None
+    try:
+        if "html" not in r.headers.get("content-type", "").lower():
+            return ""     # PDFs, JSON, images: not worth guessing at
+        html = _read(r)
+    finally:
+        r.close()
+    page = _Page(html)
+    check_blocked(r.url or url, html, page)
+    return extract(html, page)
 
 
 def fill_missing(conn, limit: int = 20, limiter: RateLimiter | None = None) -> int:
     """Try to fetch text for up to `limit` postings. Returns how many got text."""
     rows = conn.execute(
-        """SELECT id, url FROM postings
+        """SELECT id, url, first_seen_at > now() - make_interval(hours => %s) AS recent FROM postings
            WHERE status = 'pending_score' AND full_text IS NULL AND fulltext_attempts < %s
-           ORDER BY first_seen_at LIMIT %s""", (MAX_ATTEMPTS, limit)).fetchall()
-    sess, got = http.session(), 0
+             AND (fulltext_retry_at IS NULL OR fulltext_retry_at <= now())
+           ORDER BY first_seen_at LIMIT %s""", (UNREACHABLE_GRACE_HOURS, MAX_ATTEMPTS, limit)).fetchall()
+    conn.commit()             # don't hold a transaction open while fetching
+    sess, got = page_session(), 0
     limiter = limiter or RateLimiter()
     for r in rows:
-        attempts = "fulltext_attempts + 1"
+        attempts, text, failed = "fulltext_attempts + 1", "", False
         try:
             text = fetch_text(sess, r["url"], limiter)
         except Blocked as e:
             log.info("full text skipped for %s: %s", r["url"], e)
-            text, attempts = "", str(MAX_ATTEMPTS)     # don't retry a login wall or challenge
+            attempts = str(MAX_ATTEMPTS)     # don't retry a login wall or challenge
+        except requests.ConnectionError as e:
+            log.info("can't reach %s: %s", r["url"], e)
+            failed = True
+            if r["recent"]:                  # perhaps our own network: an outage must not cost attempts
+                attempts = "fulltext_attempts"
         except Exception as e:
             log.info("full text failed for %s: %s", r["url"], e)
-            text = ""
+            failed = True
         ok = len(text) >= MIN_TEXT_CHARS
-        conn.execute(
-            f"UPDATE postings SET full_text = %s, fulltext_attempts = {attempts} WHERE id = %s",
-            (text if ok else None, r["id"]))
+        try:
+            _store(conn, r["id"], text if ok else None, attempts, failed)
+        except psycopg.Error as e:           # text the database refuses: count it, keep the others
+            conn.rollback()
+            log.warning("can't store the text of %s: %s", r["url"], e)
+            _store(conn, r["id"], None, "fulltext_attempts + 1", True)
+            ok = False
         got += ok
-    conn.commit()
     return got
+
+
+def _store(conn, posting_id, text: str | None, attempts: str, failed: bool) -> None:
+    conn.execute(
+        f"""UPDATE postings SET full_text = %s, fulltext_attempts = {attempts},
+              fulltext_retry_at = CASE WHEN %s THEN now() + make_interval(
+                  mins => CASE WHEN fulltext_attempts = 0 THEN %s ELSE %s END) END
+            WHERE id = %s""", (text, failed, *RETRY_DELAYS_MINUTES, posting_id))
+    conn.commit()

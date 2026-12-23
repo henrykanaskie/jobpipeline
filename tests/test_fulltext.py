@@ -1,9 +1,13 @@
+import socket
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
 import requests
 
-from jobpipeline import fulltext
+from jobpipeline import db, fulltext
 
 PAGES = Path(__file__).parent / "fixtures" / "pages"
 
@@ -16,6 +20,15 @@ class FakeResponse:
     def __init__(self, text="", url="https://jobs.example.com/1", ctype="text/html; charset=utf-8", status=200):
         self.text, self.url, self.status_code = text, url, status
         self.headers = {"content-type": ctype}
+        self.encoding, self.closed = "utf-8", False
+
+    def iter_content(self, size):
+        data = self.text.encode()
+        for i in range(0, len(data), size):
+            yield data[i:i + size]
+
+    def close(self):
+        self.closed = True
 
 
 @pytest.fixture
@@ -137,3 +150,152 @@ def test_fill_missing_stores_text_only_on_success_and_stops_retrying_blocked(mon
     assert fulltext.fill_missing(conn) == 1 and conn.committed
     stored = [(params[0], "fulltext_attempts = 3" in sql) for sql, params in conn.updates]
     assert stored == [("x" * 300, False), (None, False), (None, True), (None, False)]
+
+
+@pytest.mark.parametrize("title", ["Design Infrastructure Engineer", "Blog Intern", "Sign Installer",
+                                   "Security Checkpoint Engineer"])
+def test_job_titles_that_contain_login_words_are_not_blocked(title):
+    html = f"<html><head><title>{title}</title></head><body>{'x ' * 200}</body></html>"
+    fulltext.check_blocked("https://jobs.example.com/careers/auth-platform-engineer", html, fulltext._Page(html))
+
+
+@pytest.mark.parametrize("url", ["https://acme.okta.com/app/x", "https://accounts.google.com/v3/x", "https://a.com/auth",
+                                 "https://a.com/auth/start", "https://a.com/login.aspx", "https://a.com/session/new"])
+def test_login_urls(url):
+    assert fulltext._is_login_url(url)
+
+
+@pytest.mark.parametrize("url", ["https://www.okta.com/company/careers/1", "https://careers.okta.com/1",
+                                 "https://notokta.com/jobs/1", "https://a.com/careers/auth-platform-engineer",
+                                 "https://a.com/login-systems-engineer"])
+def test_not_login_urls(url):
+    assert not fulltext._is_login_url(url)
+
+
+def test_jsonld_description_beats_a_login_looking_address():
+    html = page("jsonld.html")
+    fulltext.check_blocked("https://a.com/auth/jobs/1", html, fulltext._Page(html))
+
+
+def test_login_page_titles_are_still_blocked():
+    for title in ["Sign In", "Log in to Acme", "Login | Acme", "Just a moment..."]:
+        html = f"<title>{title}</title><body>hello</body>"
+        with pytest.raises(fulltext.Blocked):
+            fulltext.check_blocked("https://a.com/1", html, fulltext._Page(html))
+
+
+@pytest.mark.parametrize("unit", ["<svg ", "<svg>", "<", "<p ", "<!--", "<script ", "<input ", "<title>", "<main>",
+                                  "<script type='application/ld+json'>", "</", "<a href='", "&#"])
+def test_hostile_markup_takes_linear_time(unit):
+    html = "<body>" + unit * (400_000 // len(unit))
+    start = time.monotonic()
+    p = fulltext._Page(html)
+    fulltext.extract(html, p)
+    try:
+        fulltext.check_blocked("https://a.com/1", html, p)
+    except fulltext.Blocked:
+        pass
+    fulltext.html_to_text(html)
+    assert time.monotonic() - start < 10
+
+
+def test_unclosed_navigation_does_not_hide_the_page():
+    assert "The job" in fulltext.extract("<body><nav>Menu<div>The job</div></body>")
+    assert "Menu" not in fulltext.extract("<body><nav>Menu</nav><div>The job</div></body>")
+
+
+@pytest.fixture
+def local_site():
+    """A real HTTP server on localhost; yields (base_url, requests seen)."""
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            try:
+                self.wfile.write(b"<main>" + b"job " * 1_500_000)
+            except OSError:      # the client had enough
+                pass
+
+        def log_message(self, *args):
+            pass
+    httpd = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{httpd.server_port}", seen
+    httpd.shutdown()
+    httpd.server_close()
+
+
+def test_private_addresses_are_refused_before_connecting(local_site):
+    base, seen = local_site
+    with pytest.raises(fulltext.Blocked, match="private"):
+        fulltext.fetch_text(fulltext.page_session(), base + "/1")
+    assert seen == []
+
+
+@pytest.mark.parametrize("ip, ok", [("10.0.0.5", False), ("172.18.0.2", False), ("169.254.169.254", False),
+                                    ("100.100.1.1", False), ("::1", False), ("::ffff:10.0.0.5", False),
+                                    ("93.184.216.34", True), ("2606:2800:220:1::1", True)])
+def test_address_check(monkeypatch, ip, ok):
+    monkeypatch.setattr(fulltext.socket, "getaddrinfo", lambda *a, **k: [(socket.AF_INET, 1, 6, "", (ip, 443))])
+    monkeypatch.setattr(fulltext.HTTPAdapter, "send", lambda self, request, *a, **k: "sent")
+    req = requests.Request("GET", "http://postgres:5432/x").prepare()
+    if ok:
+        assert fulltext.PublicOnlyAdapter().send(req) == "sent"
+    else:
+        with pytest.raises(fulltext.PrivateAddress):
+            fulltext.PublicOnlyAdapter().send(req)
+
+
+def test_download_stops_at_the_size_limit(local_site):
+    base, _ = local_site
+    text = fulltext.fetch_text(fulltext.http.session(), base + "/big")      # plain session: localhost allowed
+    assert fulltext.MAX_HTML_BYTES * 0.9 < len(text) <= fulltext.MAX_HTML_BYTES
+
+
+def _pending(conn, *urls):
+    db.insert_postings(conn, [{"source": "s", "company": u, "company_display": u, "title": "SWE", "location": None,
+                               "url": u, "full_text": None} for u in urls])
+    conn.execute("UPDATE postings SET status = 'pending_score'")
+    conn.commit()
+
+
+def _row(conn, url):
+    return conn.execute("SELECT full_text, fulltext_attempts AS n, fulltext_retry_at IS NOT NULL AS waits "
+                        "FROM postings WHERE url = %s", (url,)).fetchone()
+
+
+def test_text_the_database_refuses_does_not_stop_the_others(conn, monkeypatch):
+    _pending(conn, "https://bad/1", "https://ok/1")
+    monkeypatch.setattr(fulltext, "fetch_text", lambda s, url, lim: ("a\x00" if "bad" in url else "b") * 300)
+    assert fulltext.fill_missing(conn) == 1
+    assert _row(conn, "https://bad/1") == {"full_text": None, "n": 1, "waits": True}
+    assert _row(conn, "https://ok/1")["full_text"] == "b" * 300
+
+
+def test_nul_bytes_in_a_page_are_dropped():
+    assert fulltext.extract("<main>a\x00b\x00 c</main>").replace("\ufffd", "") == "ab c"
+    assert "\x00" not in fulltext.html_to_text("a\x00b")
+
+
+def test_errors_wait_before_the_next_try_and_outages_are_free(conn, monkeypatch):
+    _pending(conn, "https://down/1", "https://err/1", "https://js/1")
+
+    def fetch(sess, url, limiter):
+        if "js" in url:
+            return "short"
+        raise requests.ConnectionError("no route") if "down" in url else requests.ReadTimeout("slow")
+    monkeypatch.setattr(fulltext, "fetch_text", fetch)
+    for _ in range(3):
+        fulltext.fill_missing(conn)
+    assert _row(conn, "https://down/1") == {"full_text": None, "n": 0, "waits": True}
+    assert _row(conn, "https://err/1") == {"full_text": None, "n": 1, "waits": True}
+    assert _row(conn, "https://js/1") == {"full_text": None, "n": 3, "waits": False}   # answered: nothing to wait for
+    # a site still unreachable after a day uses up attempts, so its postings get scored in the end
+    for _ in range(3):
+        conn.execute("UPDATE postings SET fulltext_retry_at = NULL, first_seen_at = now() - interval '2 days'")
+        fulltext.fill_missing(conn)
+    assert _row(conn, "https://down/1")["n"] == 3

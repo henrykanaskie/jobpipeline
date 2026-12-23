@@ -21,6 +21,7 @@ ALTER TABLE postings ADD COLUMN IF NOT EXISTS scored_at timestamptz;
 ALTER TABLE postings ADD COLUMN IF NOT EXISTS score_failures integer NOT NULL DEFAULT 0;
 ALTER TABLE postings ADD COLUMN IF NOT EXISTS score_retry_at timestamptz; -- backoff after a failed /score
 ALTER TABLE postings ADD COLUMN IF NOT EXISTS fulltext_attempts integer NOT NULL DEFAULT 0;
+ALTER TABLE postings ADD COLUMN IF NOT EXISTS fulltext_retry_at timestamptz; -- wait after a failed fetch
 ALTER TABLE postings ADD COLUMN IF NOT EXISTS tailor_requested_at timestamptz;
 ALTER TABLE postings ADD COLUMN IF NOT EXISTS resume_path text;          -- tailored resume
 ALTER TABLE postings ADD COLUMN IF NOT EXISTS tailor_summary text;       -- what changed and why
